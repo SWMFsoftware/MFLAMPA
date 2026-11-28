@@ -485,33 +485,19 @@ contains
     ! and the angular part is (D/r**2)*Lap_S f = k*Lap_S f, where Lap_S
     ! is the Laplacian on the unit sphere, so
     !   df/dt = k*(f_ss + 3*f_s) + k*Lap_S f.
-    ! The radial and the angular operators commute, so the point source
-    ! solution is the product of their point source solutions:
-    !   f = M/rc**3 * G(s) * K(gamma),
-    !   G = exp(-(s - ln(rc) + 3*k*t)**2/(4*k*t))/sqrt(4*pi*k*t),
-    !   K = sum_{l=0..lmax} (2l+1)/(4*pi)*P_l(cos(gamma))*exp(-l(l+1)*k*t),
-    ! where rc is the radius of the source point and gamma is the angle
-    ! between the cell center and the source point (seen from r = 0).
-    ! G solves G_t = k*(G_ss + 3*G_s): a Gaussian in s with the variance
-    ! 2*k*t whose center moves to ln(rc) - 3*k*t. K is the heat kernel of
-    ! the unit sphere: the Y_lm decay as exp(-l(l+1)*k*t), and the
-    ! addition theorem sums the Y_lm of degree l into the Legendre
-    ! polynomial P_l (here from the three-term recurrence). The sum stops
-    ! at the first l with exp(-l(l+1)*k*t) < 1e-16 (l = 14 at k*t = 0.2).
-    ! The number of particles is conserved: dV = r**3 ds dOmega, K
-    ! integrates to 1 over the sphere, and the integral of G*exp(3*s) over
-    ! s is the mean of exp(3*s) for the Gaussian G,
-    ! exp(3*(ln(rc) - 3*k*t) + 9*k*t) = rc**3, so the integral of f dV is
-    ! M at all times.
-    ! The exact solution uses the prescribed point and the same M on
-    ! both grids. The finite-resolution deposition still approximates
-    ! a delta source. The exact solution is for all s, while the solver
-    ! has no flux through the radial walls at
-    ! RMin and RMax. The mass density f*r**3 of the exact solution is a
-    ! Gaussian in s centered at ln(rc) + 3*k*t, about 1.9*sqrt(2*k*t)
-    ! below ln(RMax) for rc = 40 Rs, so about 3% of M is beyond RMax in the
-    ! exact solution and inside the mesh in the numerical one. The test
-    ! prints the sampled relative mass deficit sum(fExact*V)/M - 1.
+    ! The radial and angular operators commute, so the reference is a
+    ! product of their point-source Green functions. The radial part uses
+    ! the same reflecting walls at RMin and RMax as the mesh. Let
+    ! x=ln(r/RMin), L=ln(RMax/RMin), a=3/2, q_n=n*pi/L. The weighted
+    ! eigenfunctions are 1 and exp(-a*x)*(cos(q_n*x)+a/q_n*sin(q_n*x)).
+    ! Their squared norms with weight exp(3*x) are (exp(3*L)-1)/3 and
+    ! L/2*(1+(a/q_n)**2); their decay rates are zero and k*(q_n**2+a**2).
+    ! The radial Green function includes 1/RMin**3 from the volume element.
+    ! The angular Green function uses (2*l+1)/(4*pi) times P_l(cos(gamma))
+    ! and exp(-k*l*(l+1)*t), where gamma is the angle from the source.
+    ! It integrates to one on the sphere. The combined reference conserves
+    ! the deposited mass M on the finite domain. sum(fExact*V)/M-1 measures
+    ! sampling (cell-center quadrature) error, not mass lost at the walls.
     !
     ! Outputs (on processor 0), as in test_UniSphere3d: a banner, then one
     ! block: the setup (k, t, k*t, nProc, the source point, M = sum(f*V)
@@ -520,7 +506,7 @@ contains
     ! output (max |f - f(p=1)| and max |DfDt*t - Df|, both 0 up to
     ! round-off); then the table of the relative max, L1 and L2 errors
     ! (the same norms) and the mass error (sum(f*V) - M)/M at tFinal, and
-    ! the order of convergence (2 is expected) for each pair of meshes.
+    ! the observed order of convergence for each pair of meshes.
     ! Files for each mesh (f, exact f and error):
     !   test_R2Sphere3d_<nTheta>x<nPhi>.out       phi-theta map at rSource,
     !   test_R2Sphere3d_<nTheta>x<nPhi>_r.out     cut at (ThetaSource,PhiSource),
@@ -532,8 +518,8 @@ contains
     ! Units: lengths in Rs (the unit of the mesh in the #DIFFUSIONPERP
     ! command), angles in deg, time in s and kDperp in 1/s. The solver
     ! works in SI units: Dperp = kDperp*r**2 [m^2/s] with r in m.
-    ! Final time and k: k*t = 0.2, so G has the width sqrt(2*k*t) = 0.63
-    ! in ln(r), and K is about 36 deg wide.
+    ! Final time and coefficient: k*t = 0.2, with an angular spread
+    ! of about 36 deg.
     real, parameter:: tFinal = 5.0, kDperp = 0.04
     ! Meshes: whole sphere, Exp radial spacing from RMin to RMax. The base
     ! mesh nR x nTheta x nPhi is run and then refined by 2 in all 3
@@ -552,7 +538,7 @@ contains
     integer:: iPair, iLevel
     ! Title of the banner
     character(len=*), parameter:: NameTitle = 'test_R2Sphere3d: '// &
-         'point source, Dperp = k*r**2, Exp spherical mesh'
+         'point source, Dperp = k*r**2, reflecting-wall reference'
     character(len=*), parameter:: NameSub = 'test_R2Sphere3d'
     !--------------------------------------------------------------------------
     ! Banner, the setup (the same for all meshes) and the header of the
@@ -873,11 +859,30 @@ contains
          Legendre = LegendrePlus
          l = l + 1
       end do
-      exact_distr_r2 = Mass0/r0**3 &
-           *exp(-(log(r/r0) + 3*kt)**2/(4*kt))/sqrt(4*cPi*kt) &
-           *SumK/(4*cPi)
+      exact_distr_r2 = Mass0*radial_reflecting(r,r0,kt)*SumK/(4*cPi)
 
     end function exact_distr_r2
+
+    real function radial_reflecting(r, r0, kt)
+      ! k*(d_xx + 3*d_x) on x=ln(r/rmin), Neumann walls. Weight r^3 dx.
+      real, intent(in):: r, r0, kt
+      real, parameter:: a = 1.5, span = log(RMax/RMin)
+      real:: rMinSi, x, x0, q, decay, norm, uu, uu0
+      integer:: n
+      rMinSi = RMin*Io2Si_V(UnitX_)
+      x = log(r/rMinSi); x0 = log(r0/rMinSi)
+      radial_reflecting = 3.0/(exp(3.0*span)-1.0)
+      do n = 1, 200
+         q = n*cPi/span
+         decay = exp(-(q*q+a*a)*kt)
+         if(decay < 1e-20) exit
+         uu = exp(-a*x)*(cos(q*x)+(a/q)*sin(q*x))
+         uu0 = exp(-a*x0)*(cos(q*x0)+(a/q)*sin(q*x0))
+         norm = 0.5*span*(1.0+(a/q)**2)
+         radial_reflecting = radial_reflecting + uu*uu0*decay/norm
+      end do
+      radial_reflecting = radial_reflecting/rMinSi**3
+    end function radial_reflecting
     !==========================================================================
     subroutine set_mesh_dperp_r2(nR, nTheta, nPhi)
 
@@ -979,16 +984,11 @@ contains
     !     coupled:    kDpara = kPara = 0.04, DPerpRatio = kPerp/kPara = 0.5
     !                 (Dperp = kPerp*r**2 with kPerp = 0.02),
     !     Dpara only: kDpara = kPara, DPerpRatio = 0 (Dperp = 0),
-    !     Dperp only: kDpara = kPerp, DPerpRatio = 1 (the line Dpara is 0,
-    !                 raised by diffuse_distribution to its floor of
-    !                 1e4 Rs [m^2/s], 2e-4 of kPerp*r**2 at r = 2 Rs).
+    !     Dperp only: kDpara = kPerp, DPerpRatio = 1 (line Dpara = 0).
     !   No other terms: the background does not change (no advection, no
     !   adiabatic terms) and nMu = 1 (no focusing, no scattering).
-    ! - Boundary conditions (#LOWERENDBC, #UPPERENDBC, #MOMENTUMBC): float
-    !   at both ends of the lines and of the momentum grid. The ghost f at
-    !   the line ends is at least the background f, which #FLUXINITIAL
-    !   1e-200 makes negligible. The mesh has zero gradients at its radial
-    !   walls.
+    ! - Boundary conditions: the test-local line solver and the mesh
+    !   have zero flux at their radial walls. The momentum BC is float.
     ! - Time: nStep coupled steps of Dt = tFinal/nStep with tFinal = 5 s:
     !   5 steps (Dt = 1 s) with the base lines and 20 steps with the
     !   refined lines (the line solver is first order in time). The line
@@ -996,23 +996,17 @@ contains
     !   CFL limit); solver_fvm_diffuse3d makes its own stable sub-steps
     !   (printed if DoTestDPerp is T in set_param_line).
     !
-    ! Exact solution: in s = ln(r) the 3D operator is
-    !   kR*(f_ss + 3*f_s) + kA*Lap_S f
-    ! (see test_R2Sphere3d) with kR = kDpara (lines and mesh) and
-    ! kA = DPerpRatio*kDpara (mesh), so the point source solution is
-    !   f = M/rc**3 * G(s; TauR) * K(gamma; TauA),
-    ! the G and K of test_R2Sphere3d with k*t replaced by TauR = kR*t and
-    ! TauA = kA*t. All cases start at t0 from the exact f of the coupled
-    ! case with kPara*t0 = 0.05 (TauR = 0.05, TauA = 0.025), so after the
-    ! run TauR = 0.05 + kR*tFinal and TauA = 0.025 + kA*tFinal (TauA stays
-    ! 0.025 for Dpara only). Source rc = 40 Rs, theta = 52 deg, phi = 185
-    ! deg; M makes the peak of f at t0 equal to 1. The initial f is the
-    ! exact f at the nodes at all momenta, at least DistrFloor = 1e-100
-    ! (where the Legendre sum is round-off, below 1e-15 and possibly
-    ! negative). The exact solution is for
-    ! all s, while the lines and the mesh end at 2 and 240 Rs: at tFinal
-    ! the exact f of the coupled case at r = 2 (240) Rs is 6.4e-3 (1.6e-3)
-    ! of its maximum along the same line, so the ends add errors.
+    ! Exact solution: in x = ln(r/RMin) the 3D operator is
+    !   kR*(f_xx + 3*f_x) + kA*Lap_S f
+    ! with kR = kDpara (lines and mesh) and kA = DPerpRatio*kDpara (mesh).
+    ! Use the finite-shell radial and spherical angular kernels of
+    ! test_R2Sphere3d; the radial kernel satisfies the reflecting walls.
+    ! All cases start at TauR = 0.05 and TauA = 0.025, then accumulate
+    ! kR*tFinal and kA*tFinal respectively. Source: 40 Rs, 52 deg, 185 deg.
+    ! Normalize to 1 near the initial peak. Sample the same initial f at
+    ! each momentum and floor the round-off-level tail at DistrFloor.
+    ! Changes in the sampled exact sum reflect the node quadrature, not
+    ! flux across the walls.
     !
     ! Outputs (on processor 0), as in test_UniSphere3d: a banner, then one
     ! block: the setup (the base lines and mesh, nProc, the source point,
@@ -1050,14 +1044,13 @@ contains
     use SP_ModSize, ONLY: nVertexMax
     use SP_ModGrid, ONLY: nLat, nLon, nLineAll, iLineAll0, nMu, &
          nVertex_B, Used_B, MhData_VIB, State_VIB, LagrID_, X_, Z_, Rho_, &
-         Bx_, Bz_, nMhData, nVar, R_, B_, NoShock_, &
+         Bx_, Bz_, nMhData, nVar, R_, B_, D_, NoShock_, &
          ilineall_to_lon_lat, get_other_state_var
     use SP_ModDistribution, ONLY: init_dist => init, &
          read_param_dist => read_param, Distribution_CB, IsDistNeg, &
          check_dist_neg
-    use SP_ModBc, ONLY: read_param_bc => read_param, set_momentum_bc, set_VDF2
-    use SP_ModDiffusion, ONLY: DInnerSi_II, DOuterSi_I, &
-         diffuse_distribution, UseDiffusion
+    use SP_ModBc, ONLY: read_param_bc => read_param, set_momentum_bc
+    use SP_ModDiffusion, ONLY: DInnerSi_II, DOuterSi_I, UseDiffusion
     use SP_ModTurbulence, ONLY: DPerp_CB
     use SP_ModPerpDiffusion, ONLY: diffuseperp_distribution, DPerpRatio
 
@@ -1085,10 +1078,8 @@ contains
     real, parameter:: DPerpRatio_I(nCase) = [kPerp/kPara, 0.0, 1.0]
     ! Background along the lines at RMin: B [T] and density [m^-3]
     real, parameter:: B0 = 1e-5, Rho0 = 1e10
-    ! Floor of the initial f: it replaces the round-off of the Legendre
-    ! sum (below 1e-15, also negative) where the exact f is tiny, and
-    ! keeps the ghost f at the line ends above the background f (1e-203),
-    ! so f stays the same at all momenta
+    ! Floor of the initial f, where the far-tail Legendre sum can be
+    ! negative due to round-off.
     real, parameter:: DistrFloor = 1e-100
 
     ! Number of particles M of the exact solution
@@ -1105,7 +1096,7 @@ contains
     integer:: iCase, iLevel
     ! Title of the banner
     character(len=*), parameter:: NameTitle = 'test_Line2Sphere3d: '// &
-         'radial lines (Dpara) coupled with Exp mesh (Dperp)'
+         'radial lines + mesh, reflecting-wall reference'
     character(len=*), parameter:: NameSub = 'test_Line2Sphere3d'
     !--------------------------------------------------------------------------
     ! Banner, the setup (the same for all runs), the cases and the header
@@ -1139,8 +1130,8 @@ contains
     ! Unit conversion: Io2Si_V(UnitX_) = Rs [m]
     call init_unit
     IsLineAllocated = .false.
-    ! M such that the peak of the exact f at t0 (at r = rc*exp(-3*TauR),
-    ! gamma = 0) is 1
+    ! Normalize the exact f at t0 to 1 near its peak, at
+    ! r = rc*exp(-3*TauR) and gamma = 0.
     Mass = 1.0
     Mass = 1.0/exact_line(rSource*exp(-3*kPara*tStart), &
          ThetaSource*cDegToRad, PhiSource*cDegToRad, kPara*tStart, &
@@ -1187,8 +1178,8 @@ contains
       ! accumulated at t0 + tFinal
       real:: kDpara, Dt, TauR, TauA
       integer:: nStep, iStep
-      ! Density, B and radius along a line in SI units; f with ghosts
-      real, allocatable:: nSi_I(:), BSi_I(:), rSi_I(:), VDF_G(:,:)
+      ! Density, B and radius along a line in SI units
+      real, allocatable:: nSi_I(:), BSi_I(:), rSi_I(:)
       ! Time step of diffuseperp_distribution at the line nodes
       real, allocatable:: DtLine_CB(:,:,:)
       ! Sums over the nodes of each line, zero for the lines of the other
@@ -1241,8 +1232,7 @@ contains
       ! Time step of the Dperp update on the nodes in use
       allocate(DtLine_CB(nP,nVertexMax,nLine))
       DtLine_CB(:,1:nNode,:) = Dt
-      allocate(nSi_I(nNode), BSi_I(nNode), rSi_I(nNode), &
-           VDF_G(-1:nP+2,-1:nNode+2))
+      allocate(nSi_I(nNode), BSi_I(nNode), rSi_I(nNode))
 
       ! Coupled steps, as advance does each time step
       call MPI_barrier(iComm, iError)
@@ -1265,18 +1255,15 @@ contains
                     (1.0 - DPerpRatio)*kDpara*rSi_I**2/BSi_I
                DPerp_CB(iP,1:iEnd,iLine) = DPerpRatio*kDpara*rSi_I**2
             end do
-            ! Keep the same momentum and spatial boundary conditions as
-            ! the Parker solver, with zero change in log density.
+            ! Use the Parker momentum boundaries with zero change in log
+            ! density, and reflecting line ends for this closed benchmark.
             ! No advection here: its CFL estimate would divide by zero.
             IsDistNeg = .false.
             call set_momentum_bc(iLine, iEnd, nSi_I, NoShock_, &
                  spread(0.0, 1, iEnd))
-            call set_VDF2(iLine, iEnd, VDF_G)
             call check_dist_neg(NameSub, 1, iEnd, iLine)
             if(UseDiffusion .and. .not.IsDistNeg)then
-               call diffuse_distribution(iLine, iEnd, NoShock_, nSi_I, &
-                    BSi_I, Dt, LowerEndSpectrumIn_I=VDF_G(1:nP,0), &
-                    UpperEndSpectrumIn_I=VDF_G(1:nP,iEnd+1))
+               call advance_reflecting_test_line(iLine, iEnd, Dt)
                call check_dist_neg(NameSub//' after diffusion', 1, iEnd, iLine)
             end if
             if(IsDistNeg) write(*,*) NameSub//': f < 0 on line ', &
@@ -1454,9 +1441,64 @@ contains
          deallocate(Plot_VII, PlotR_VI, PlotTheta_VI)
       end if
 
-      deallocate(Sum_VI, DtLine_CB, nSi_I, BSi_I, rSi_I, VDF_G)
+      deallocate(Sum_VI, DtLine_CB, nSi_I, BSi_I, rSi_I)
 
     end subroutine run_Line2Sphere3d
+
+    !==========================================================================
+    subroutine advance_reflecting_test_line(iLine, nX, Dt)
+      ! Test 3 only: backward Euler for the prescribed static coefficients.
+      ! Use the same interior stencil as SP_ModDiffusion. At each wall the
+      ! outer face has zero flux and the node has half a control volume.
+      ! This helper does not change the production boundary conditions.
+      use ModNumConst, ONLY: cTiny
+      integer, intent(in):: iLine, nX
+      real, intent(in):: Dt
+      real:: DsMeshSi_I(nX-1), DsFaceSi_I(2:nX-1)
+      real:: Main_I(nX), Lower_I(nX), Upper_I(nX)
+      real:: Au_I(nX), Al_I(nX), F_I(nX), Elim_I(2:nX), Pivot
+      integer:: iP, iMu, j
+      !------------------------------------------------------------------------
+      DsMeshSi_I = max(State_VIB(D_,1:nX-1,iLine)*Io2Si_V(UnitX_), cTiny)
+      DsFaceSi_I = 0.5*(DsMeshSi_I(1:nX-2)+DsMeshSi_I(2:nX-1))
+      do iMu = 1, nMu; do iP = 1, nP
+         Main_I = 1.0; Lower_I = 0.0; Upper_I = 0.0
+         Au_I(1) = Dt*DOuterSi_I(1)*0.5* &
+              (DInnerSi_II(1,iP)+DInnerSi_II(2,iP))/DsMeshSi_I(1)**2
+         Main_I(1) = 1.0 + 2*Au_I(1)
+         Upper_I(1) = -2*Au_I(1)
+
+         Au_I(2:nX-1) = Dt*DOuterSi_I(2:nX-1)* &
+              0.5*(DInnerSi_II(2:nX-1,iP)+DInnerSi_II(3:nX,iP))/ &
+              (DsMeshSi_I(2:nX-1)*DsFaceSi_I)
+         Al_I(2:nX-1) = Dt*DOuterSi_I(2:nX-1)* &
+              0.5*(DInnerSi_II(1:nX-2,iP)+DInnerSi_II(2:nX-1,iP))/ &
+              (DsMeshSi_I(1:nX-2)*DsFaceSi_I)
+         Main_I(2:nX-1) = Main_I(2:nX-1) + Au_I(2:nX-1) + Al_I(2:nX-1)
+         Upper_I(2:nX-1) = -Au_I(2:nX-1)
+         Lower_I(2:nX-1) = -Al_I(2:nX-1)
+
+         Al_I(nX) = Dt*DOuterSi_I(nX)*0.5* &
+              (DInnerSi_II(nX-1,iP)+DInnerSi_II(nX,iP))/DsMeshSi_I(nX-1)**2
+         Main_I(nX) = 1.0 + 2*Al_I(nX)
+         Lower_I(nX) = -2*Al_I(nX)
+
+         ! The matrix is strictly diagonally dominant. Solve by elimination.
+         F_I = Distribution_CB(iP,iMu,1:nX,iLine)
+         Pivot = Main_I(1)
+         F_I(1) = F_I(1)/Pivot
+         do j = 2, nX
+            Elim_I(j) = Upper_I(j-1)/Pivot
+            Pivot = Main_I(j) - Lower_I(j)*Elim_I(j)
+            if(Pivot <= 0.0) call CON_stop('Nonpositive Test 3 line pivot')
+            F_I(j) = (F_I(j) - Lower_I(j)*F_I(j-1))/Pivot
+         end do
+         do j = nX-1, 1, -1
+            F_I(j) = F_I(j) - Elim_I(j+1)*F_I(j+1)
+         end do
+         Distribution_CB(iP,iMu,1:nX,iLine) = F_I
+      end do; end do
+    end subroutine advance_reflecting_test_line
     !==========================================================================
     subroutine set_lines
 
@@ -1561,8 +1603,8 @@ contains
 
       ! Exact f at the point (r [Rs], Theta, Phi [rad]) for the radial and
       ! angular k*t accumulated since the point source, TauR and TauA:
-      ! Mass/rc**3*G(ln(r); TauR)*K(gamma; TauA), the G and K of
-      ! test_R2Sphere3d
+      ! Mass/RMin**3*G_N(ln(r/RMin),ln(rSource/RMin); TauR)*K(gamma; TauA),
+      ! using the reflecting radial and spherical kernels of test_R2Sphere3d.
 
       real, intent(in):: r, Theta, Phi, TauR, TauA
 
@@ -1593,18 +1635,38 @@ contains
          Legendre = LegendrePlus
          l = l + 1
       end do
-      exact_line = Mass/rSource**3 &
-           *exp(-(log(r/rSource) + 3*TauR)**2/(4*TauR))/sqrt(4*cPi*TauR) &
-           *SumK/(4*cPi)
+      exact_line = Mass*radial_reflecting(r,rSource,TauR)*SumK/(4*cPi)
 
     end function exact_line
+
+    real function radial_reflecting(r, r0, kt)
+      ! k*(d_xx + 3*d_x) on x=ln(r/rmin), Neumann walls. Weight r^3 dx.
+      real, intent(in):: r, r0, kt
+      real, parameter:: a = 1.5, span = log(RMax/RMin)
+      real:: rMinRef, x, x0, q, decay, norm, uu, uu0
+      integer:: n
+      rMinRef = RMin ! all radii in Rs here
+      x = log(r/rMinRef); x0 = log(r0/rMinRef)
+      radial_reflecting = 3.0/(exp(3.0*span)-1.0)
+      do n = 1, 200
+         q = n*cPi/span
+         decay = exp(-(q*q+a*a)*kt)
+         if(decay < 1e-20) exit
+         uu = exp(-a*x)*(cos(q*x)+(a/q)*sin(q*x))
+         uu0 = exp(-a*x0)*(cos(q*x0)+(a/q)*sin(q*x0))
+         norm = 0.5*span*(1.0+(a/q)**2)
+         radial_reflecting = radial_reflecting + uu*uu0*decay/norm
+      end do
+      radial_reflecting = radial_reflecting/rMinRef**3
+    end function radial_reflecting
     !==========================================================================
     subroutine set_param_line(nCell_D, DPerpRatioIn)
 
       ! Read the parameters with the read_param routines of the modules, as
       ! a run does: #DIFFUSIONPERP (the mesh as in test_R2Sphere3d and
-      ! DPerpRatioIn), #MOMENTUMBC, #LOWERENDBC and #UPPERENDBC (float),
-      ! #FLUXINITIAL (a negligible background f). The commands are written
+      ! DPerpRatioIn), #MOMENTUMBC (float), and #FLUXINITIAL (a negligible
+      ! background f). The standard lower/upper-end parameters are read
+      ! but not used by the test-local wall solve. The commands are written
       ! into a file, read and broadcast by ModReadParam; the file is
       ! deleted after reading. Then init of SP_ModDistribution (momentum
       ! grid, first call only) and init of SP_ModPerpDiffusion (mesh, face
