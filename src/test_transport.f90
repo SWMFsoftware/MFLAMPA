@@ -34,16 +34,17 @@ module ModTestDperp
   !   sphere spreads as the 3D Gaussian of free space, and the number of
   !   particles is conserved
   ! - test_R2Sphere3d: a point source with Dperp = k*r**2 on the
-  !   whole sphere spreads as a Gaussian in ln(r) times the heat kernel of
-  !   the unit sphere (a Y_lm decays as exp(-l(l+1)*k*t)), and the number
-  !   of particles is conserved
+  !   whole sphere spreads as a series in ln(r) with reflecting walls at
+  !   RMin and RMax times the heat kernel of the unit sphere (a Y_lm decays
+  !   as exp(-l(l+1)*k*t)), and the number of particles is conserved
   ! - test_Line2Sphere3d: the coupled cycle of a run on radial field
   !   lines: diffusion along the lines (Dpara), then Dperp on the mesh
   !   (line -> mesh -> line), with Dpara and Dperp proportional to r**2;
   !   the solution is that of test_R2Sphere3d with different k in r and
   !   in angle
-  ! The tests call the solvers of SP_ModPerpDiffusion (and the line solver
-  ! of SP_ModDiffusion); they do not have a copy of them.
+  ! The tests call the solvers of SP_ModPerpDiffusion; they do not have a
+  ! copy of them. test_Line2Sphere3d has its own line solver with
+  ! reflecting ends (advance_reflecting_test_line).
 
   use ModMpi
   use ModNumConst, ONLY: cPi, cRadToDeg, cDegToRad
@@ -829,7 +830,7 @@ contains
 
       ! Exact f at the point (r [m], Theta, Phi [rad]) at t = tFinal for
       ! the point source of Mass0 particles at (r0, Theta0, Phi0):
-      ! Mass0/r0**3*G(ln(r))*K(gamma), see test_R2Sphere3d
+      ! Mass0*radial_reflecting(r, r0, k*t)*K(gamma), see test_R2Sphere3d
 
       real, intent(in):: r, Theta, Phi, r0, Theta0, Phi0, Mass0
 
@@ -949,17 +950,19 @@ contains
     ! r-theta-phi mesh, coupled in each time step as in the time-accurate
     ! advance of SP_ModAdvance (src/ModAdvance.f90):
     !   1. on each line of this processor: apply the boundary conditions,
-    !      then call diffuse_distribution (implicit Dpara along the line).
+    !      then call advance_reflecting_test_line (implicit Dpara along the
+    !      line; a run calls diffuse_distribution here).
     !      The test background is static, so there is no advection step.
     !   2. diffuseperp_distribution: f on the lines is interpolated to the
     !      mesh (intersections of the lines with the shells, triangulation
     !      of each shell), solver_fvm_diffuse3d advances the mesh f with
     !      Dperp, and the change of f is interpolated back and applied on
     !      the line nodes.
-    ! The test calls these routines in this order; it has no copy of them.
+    ! The test calls these routines in this order; it has no copy of the
+    ! step 2 routines.
     ! It does not call advance itself: advance gets Dpara from
     ! set_diffusion_coef, which computes it from the turbulence (growing as
-    ! p**(1/3)*v with the momentum), so the test sets the outputs of
+    ! p**(1/3)*v with the momentum), so the test sets the arrays filled by
     ! set_diffusion_coef on each line before the line solver instead.
     !
     ! Setup (lengths in Rs, angles in deg, time in s, k in 1/s; the
@@ -976,11 +979,11 @@ contains
     ! - Mesh: as in test_R2Sphere3d, 9 x 10 x 18 cells for the base lines
     !   and 18 x 20 x 36 for the refined lines (Exp in r, 2 to 240 Rs).
     ! - Coefficients, the same at all momenta: Dpara = kDpara*r**2 is
-    !   split with DPerpRatio (#DIFFUSIONPERP) as in set_diffusion_coef:
-    !   the line solver gets Dpara*(1 - DPerpRatio) (DInnerSi_II times
-    !   DOuterSi_I = B) and the mesh gets Dperp = DPerpRatio*Dpara
-    !   (DPerp_CB on the line nodes), so the total radial diffusion is
-    !   Dpara. Three cases:
+    !   split with DPerpRatio (#DIFFUSIONPERP): the line solver gets
+    !   Dpara*(1 - DPerpRatio) (DInnerSi_II times DOuterSi_I = B) and the
+    !   mesh gets Dperp = DPerpRatio*Dpara (DPerp_CB on the line nodes), so
+    !   the total radial diffusion is Dpara (set_diffusion_coef would give
+    !   the mesh DPerpRatio*(1 - DPerpRatio)*Dpara). Three cases:
     !     coupled:    kDpara = kPara = 0.04, DPerpRatio = kPerp/kPara = 0.5
     !                 (Dperp = kPerp*r**2 with kPerp = 0.02),
     !     Dpara only: kDpara = kPara, DPerpRatio = 0 (Dperp = 0),
@@ -1246,9 +1249,9 @@ contains
             nSi_I = MhData_VIB(Rho_,1:iEnd,iLine)
             BSi_I = State_VIB(B_,1:iEnd,iLine)
             rSi_I = State_VIB(R_,1:iEnd,iLine)*Rs
-            ! The outputs of set_diffusion_coef for Dpara = kDpara*r**2:
-            ! DOuter = B, DInner = Dpara*(1 - DPerpRatio)/B on the line,
-            ! and Dperp = DPerpRatio*Dpara for the mesh
+            ! Prescribed for Dpara = kDpara*r**2 in the arrays of
+            ! set_diffusion_coef: DOuter = B, DInner = Dpara*(1 - DPerpRatio)/B
+            ! on the line, and Dperp = DPerpRatio*Dpara for the mesh
             DOuterSi_I(1:iEnd) = BSi_I
             do iP = 1, nP
                DInnerSi_II(1:iEnd,iP) = &
