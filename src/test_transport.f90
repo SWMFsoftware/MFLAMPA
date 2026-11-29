@@ -80,8 +80,8 @@ module ModTestDperp
   ! Base mesh of the solver: nRTest shells between RMinTest and RMaxTest
   ! (Linear) and nThetaTest x nPhiTest cells on each shell. The source
   ! cell (iR = nR/2+1) is at r = 11.5 Rs, where the cells are about 1 Rs
-  ! (half of the width) wide in all 3 directions. The test is repeated
-  ! on the mesh refined by 2 in all 3 directions.
+  ! (half of the width) wide in all 3 directions. The test also uses half
+  ! and twice this resolution in all 3 directions, as in the report.
   real, parameter:: RMinTest = 2.0, RMaxTest = 20.0
   integer, parameter:: nRTest = 18, nThetaTest = 36, nPhiTest = 72
   ! Dperp = DperpTest in the cells closer to the source than RadiusDperp
@@ -118,24 +118,28 @@ contains
     !
     ! Outputs (on processor 0): a banner, then one block: the setup
     ! (Dperp, t, the width, nProc and the source cell), a table with one
-    ! row per mesh (the base mesh and the 2x refined mesh): the wall time
-    ! of the solver, the relative change of the number of particles
+    ! row per mesh (9 x 18 x 36, 18 x 36 x 72, 36 x 72 x 144): the wall
+    ! time of the solver, the relative change of the number of particles
     ! sum(f*V) from t = 0 to tFinalTest, min f and two checks of the
     ! solver output, both 0 up to round-off: the same f at all momenta
     ! (max |f - f(p=1)|) and its df/dt times t = the change of f (max
     ! |DfDt*t - Df|, Df = f - f(t=0)); then the table of the relative
-    ! max, L1 and L2 errors and the order of convergence (2 is expected).
+    ! max, L1 and L2 errors and the order of convergence from coarse to fine.
     ! Files (f, exact f and error):
     !   test_UniSphere3d.out     phi-theta map on the source shell,
     !   test_UniSphere3d_r.out   radial cut through the source,
     !                                 both on the base mesh
-    !   test_UniSphere3d_x2*.out the same for the refined mesh
+    !   test_UniSphere3d_coarse*.out the same for the coarse mesh
+    !   test_UniSphere3d_x2*.out     the same for the refined mesh
     ! Any number of MPI processors: the solver updates the shells of each
     ! processor; the sums are made per shell and the plots are collected
     ! on processor 0, so the results are the same for any nProc.
 
-    integer, parameter:: nMesh = 2
-    ! Relative max, L1 and L2 errors on the base and the refined meshes
+    integer, parameter:: nMesh = 3
+    integer, parameter:: nCellCoarse_D(3) = [nRTest, nThetaTest, nPhiTest]/2
+    character(len=7), parameter:: NameSuffix_I(nMesh) = &
+         [character(len=7):: '_coarse', '', '_x2']
+    ! Relative max, L1 and L2 errors on each mesh
     real:: Error_VI(3,nMesh)
     integer:: iMesh
     ! Title of the banner
@@ -162,29 +166,30 @@ contains
     nLine = 0
 
     do iMesh = 1, nMesh
-       call run_UniSphere3d(2**(iMesh-1), Error_VI(:,iMesh))
+       call run_UniSphere3d(2**(iMesh-1)*nCellCoarse_D, &
+            trim(NameSuffix_I(iMesh)), Error_VI(:,iMesh))
     end do
 
     if(iProc /= 0) RETURN
     write(*,'(a)') NameSub//': relative errors at t = tFinalTest'
     write(*,'(a)') '   nR nTheta  nPhi   max error    L1 error    L2 error'
     do iMesh = 1, nMesh
-       write(*,'(i5,i7,i6,3es12.4)') nRTest*2**(iMesh-1), &
-            nThetaTest*2**(iMesh-1), nPhiTest*2**(iMesh-1), Error_VI(:,iMesh)
+       write(*,'(i5,i7,i6,3es12.4)') 2**(iMesh-1)*nCellCoarse_D, &
+            Error_VI(:,iMesh)
     end do
-    write(*,'(a,3f12.3)') ' order of convergence', &
-         log(Error_VI(:,1)/Error_VI(:,2))/log(2.0)
+    write(*,'(a,3f12.2)') ' p: coarse to fine', &
+         log(Error_VI(:,1)/Error_VI(:,nMesh))/log(real(2**(nMesh-1)))
 
   contains
     !==========================================================================
-    subroutine run_UniSphere3d(nRefine, Error_V)
+    subroutine run_UniSphere3d(nCell_D, NameSuffix, Error_V)
 
-      ! One mesh of the test: the base mesh refined by nRefine in all 3
-      ! directions. Set the mesh, f and Dperp, call the solver to
-      ! tFinalTest, compare with the exact solution, print the results and
-      ! save the plot files
+      ! One mesh: set the mesh, f and Dperp, call the solver to tFinalTest,
+      ! compare with the exact solution, print the results and save the
+      ! plot files using the suffix for this mesh.
 
-      integer, intent(in):: nRefine
+      integer, intent(in):: nCell_D(3)
+      character(len=*), intent(in):: NameSuffix
       real,    intent(out):: Error_V(3) ! relative max, L1 and L2 errors
 
       ! Shells of this processor: the same split as in init_dperp
@@ -221,8 +226,7 @@ contains
       ! Only the commented-out mesh line used NameSub (unused parameter)
       ! character(len=*), parameter:: NameSub = 'run_UniSphere3d'
       !------------------------------------------------------------------------
-      call set_mesh_dperp(nRTest*nRefine, nThetaTest*nRefine, &
-           nPhiTest*nRefine)
+      call set_mesh_dperp(nCell_D(1), nCell_D(2), nCell_D(3))
 
       ! Shells of this processor: the first mod(nRPerp,nProc) processors
       ! have one more (as iRPerpStart_I and iRPerpEnd_I in init_dperp)
@@ -373,9 +377,7 @@ contains
       call MPI_allreduce(MPI_IN_PLACE, Plot_VI, size(Plot_VI), MPI_REAL, &
            MPI_SUM, iComm, iError)
       if(iProc == 0)then
-         NameFile = 'test_UniSphere3d'
-         if(nRefine > 1) write(NameFile,'(a,i0)') &
-              'test_UniSphere3d_x', nRefine
+         NameFile = 'test_UniSphere3d'//NameSuffix
          call save_plot_file(NameFile=trim(NameFile)//'.out', &
               TypeFileIn='ascii', TimeIn=tFinalTest, nStepIn=1, &
               StringHeaderIn='test_UniSphere3d: f, exact f and '// &
@@ -472,7 +474,7 @@ contains
     ! own r-theta-phi mesh (from init) with the exponential radial spacing
     ! (ScaleRPerp = Exp).
     !
-    ! Setup: deposit the same mass M at the same point on both grids.
+    ! Setup: deposit the same mass M at the same point on all grids.
     ! Split M over neighboring cell centers with trilinear weights in
     ! (ln(r), theta, phi), and divide each share by its cell volume.
     ! This preserves M and the first moments in those coordinates. Use
@@ -507,7 +509,7 @@ contains
     ! output (max |f - f(p=1)| and max |DfDt*t - Df|, both 0 up to
     ! round-off); then the table of the relative max, L1 and L2 errors
     ! (the same norms) and the mass error (sum(f*V) - M)/M at tFinal, and
-    ! the observed order of convergence for each pair of meshes.
+    ! the observed order of convergence from coarse to fine.
     ! Files for each mesh (f, exact f and error):
     !   test_R2Sphere3d_<nTheta>x<nPhi>.out       phi-theta map at rSource,
     !   test_R2Sphere3d_<nTheta>x<nPhi>_r.out     cut at (ThetaSource,PhiSource),
@@ -523,23 +525,20 @@ contains
     ! of about 36 deg.
     real, parameter:: tFinal = 5.0, kDperp = 0.04
     ! Meshes: whole sphere, Exp radial spacing from RMin to RMax. The base
-    ! mesh nR x nTheta x nPhi is run and then refined by 2 in all 3
-    ! directions. read_param makes an odd nTheta even, so the base mesh is
-    ! 9 x 10 x 18 (not 9 x 9 x 18) and its 2x is 18 x 20 x 36.
+    ! mesh nR x nTheta x nPhi is refined twice by 2 in all 3 directions:
+    ! 9 x 10 x 18, 18 x 20 x 36 and 36 x 40 x 72, as in the report.
     real, parameter:: RMin = 2.0, RMax = 240.0
-    integer, parameter:: nPair = 1
-    integer, parameter:: nCellBase_DI(3,nPair) = reshape( &
-         [9, 10, 18], [3, nPair])
+    integer, parameter:: nLevel = 3, nCellBase_D(3) = [9, 10, 18]
     ! Interior source point and fixed total mass in Rs^3 (f is dimensionless).
     real, parameter:: rSource = 40.0, ThetaSource = 52.0, PhiSource = 185.0
     real, parameter:: MassSource = 1.0
 
-    ! Relative max, L1, L2 and mass errors on the base and refined meshes
-    real:: Error_VII(4,2,nPair)
-    integer:: iPair, iLevel
+    ! Relative max, L1, L2 and mass errors on each mesh
+    real:: Error_VI(4,nLevel)
+    integer:: iLevel
     ! Title of the banner
     character(len=*), parameter:: NameTitle = 'test_R2Sphere3d: '// &
-         'point source, Dperp = k*r**2, reflecting-wall reference'
+         'point source, Dperp = k*r**2'
     character(len=*), parameter:: NameSub = 'test_R2Sphere3d'
     !--------------------------------------------------------------------------
     ! Banner, the setup (the same for all meshes) and the header of the
@@ -561,23 +560,20 @@ contains
     ! No field lines in this test (init_dperp allocates DPerp_CB with nLine)
     nLine = 0
 
-    do iPair = 1, nPair; do iLevel = 1, 2
-       call run_R2Sphere3d(iLevel*nCellBase_DI(:,iPair), &
-            Error_VII(:,iLevel,iPair))
-    end do; end do
+    do iLevel = 1, nLevel
+       call run_R2Sphere3d(2**(iLevel-1)*nCellBase_D, Error_VI(:,iLevel))
+    end do
 
     if(iProc /= 0) RETURN
     write(*,'(a)') NameSub//': relative errors at t = tFinal'
     write(*,'(a)') '   nR nTheta  nPhi   max error    L1 error    L2 error'// &
          '  mass error'
-    do iPair = 1, nPair
-       do iLevel = 1, 2
-          write(*,'(i5,i7,i6,4es12.4)') iLevel*nCellBase_DI(:,iPair), &
-               Error_VII(:,iLevel,iPair)
-       end do
-       write(*,'(a,3f12.3)') ' order of convergence', &
-            log(Error_VII(1:3,1,iPair)/Error_VII(1:3,2,iPair))/log(2.0)
+    do iLevel = 1, nLevel
+       write(*,'(i5,i7,i6,4es12.4)') 2**(iLevel-1)*nCellBase_D, &
+            Error_VI(:,iLevel)
     end do
+    write(*,'(a,3f12.2)') ' p: coarse to fine', &
+         log(Error_VI(1:3,1)/Error_VI(1:3,nLevel))/log(real(2**(nLevel-1)))
 
   contains
     !==========================================================================
@@ -738,7 +734,7 @@ contains
       end if
 
       ! Collect the numerical cuts in the same physical locations on
-      ! both grids. Each rank contributes only its own radial shells.
+      ! all grids. Each rank contributes only its own radial shells.
       allocate(Plot_VII(3,nPhiPerp,nThetaPerp), PlotR_VI(3,nRPerp), &
            PlotTheta_VI(3,nThetaPerp))
       Plot_VII = 0.0; PlotR_VI = 0.0
@@ -1099,7 +1095,7 @@ contains
     integer:: iCase, iLevel
     ! Title of the banner
     character(len=*), parameter:: NameTitle = 'test_Line2Sphere3d: '// &
-         'radial lines + mesh, reflecting-wall reference'
+         'radial lines + mesh'
     character(len=*), parameter:: NameSub = 'test_Line2Sphere3d'
     !--------------------------------------------------------------------------
     ! Banner, the setup (the same for all runs), the cases and the header
@@ -1160,7 +1156,7 @@ contains
                iLevel*nNodeBase, iLevel*nThetaLineBase, &
                iLevel*nPhiLineBase, Error_VII(:,iCase,iLevel)
        end do
-       write(*,'(a,3f12.3)') ' order of convergence      ', &
+       write(*,'(a,3f12.2)') ' order of convergence      ', &
             log(Error_VII(1:3,iCase,1)/Error_VII(1:3,iCase,2))/log(2.0)
     end do
 
