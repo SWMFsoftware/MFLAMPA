@@ -3,8 +3,10 @@
 !  For more information, see http://csem.engin.umich.edu/tools/swmf
 module SP_ModPerpDiffusion
 
-  ! Solve the perpendicular diffusion term in the Parker equation
-  ! Dperp acts on the mu-averaged f and its term is added to every mu
+  ! Solve the perpendicular diffusion term in the Parker equation.
+  ! Dperp acts on the mu-averaged f on the spherical mesh. The additional
+  ! source term is split into gain and relative loss rates and applied at
+  ! every mu on the field lines.
   use ModMpi
   use ModNumConst, ONLY: cPi, cTwoPi, cTiny
   use ModUtilities, ONLY: CON_stop
@@ -424,7 +426,7 @@ contains
           end do
        end do
     end if
-    ! Broadcast Dperp coefficient to all processes
+    ! Broadcast the mu-averaged VDF on the mesh to all processes
     if(nProc > 1) then
        do iPE = 0, nProc-1
           call MPI_BCAST(DistrPerp_4D, nPhiPerp*nThetaPerp*nRPerp* &
@@ -435,7 +437,7 @@ contains
     ! Save the grid f before the sub-steps (the same on all processors)
     DistrOld_4D = DistrPerp_4D(1:nP,:,:,:)
 
-    ! Step 4: Solve the DPerp equation in multiple uniform layers by FVM
+    ! Step 4: Solve DPerp on the spherical mesh by FVM
     source_4D = 0.0
     ! Pass the shells of this processor only, so that the dummy shell
     ! range iRStart:iREnd refers to the same global shells
@@ -460,9 +462,9 @@ contains
        RETURN
     end if
 
-    ! Step 4b: split df/dt at every grid node into an absolute gain rate
-    ! and a relative loss rate. Every processor holds the full source_4D
-    ! and DistrOld_4D, so this element-wise split is identical on all.
+    ! Step 5: Additional source term. Split df/dt from the mesh solve into
+    ! absolute gain and relative loss rates at each cell. Each processor
+    ! holds the full source_4D and DistrOld_4D, so the split is identical.
     Gain_4D = max(source_4D(1:nP,:,:,:), 0.0)
     where(DistrOld_4D > DistrTiny)
        LossRel_4D = min(source_4D(1:nP,:,:,:), 0.0)/DistrOld_4D
@@ -474,14 +476,13 @@ contains
     if(.not.IsSteadyState .and. dtIn_CB(1,1,1) > 0.0) &
          LossRel_4D = max(LossRel_4D, -1.0/dtIn_CB(1,1,1))
 
-    ! Step 5: Interpolate gain and relative loss back to the line nodes
-    ! uniform grid => intersection points
+    ! Step 6: Return the rates from the mesh to the intersections
     ! (pass the shells of this processor, matching the dummy shell range)
     call interp_source_intersect(                                     &
          Gain_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)),      &
          LossRel_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)),   &
          Gain_IV, LossRel_IV)
-    ! intersection points => field line nodes
+    ! Step 7: Return the rates to the field-line nodes and apply them
     call interp_source_linenode(Gain_IV, LossRel_IV, dtIn_CB)
 
   end subroutine diffuseperp_distribution_c
