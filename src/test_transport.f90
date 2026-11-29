@@ -517,6 +517,37 @@ contains
     ! Interpolate numerical f to these fixed cuts, without changing the
     ! evaluation of the error norms at the cell centers.
     ! Any number of MPI processors, as in test_UniSphere3d.
+    !
+    ! Sketch: the base mesh in the plane phi = PhiSource, unrolled (r to
+    ! the right, Exp cells uniform in ln(r); theta down; j = 6 to 10 not
+    ! drawn). . = cell center; * = the source (rSource, ThetaSource,
+    ! PhiSource) = (40 Rs, 52 deg, 185 deg); x = centers that share M =
+    ! 1 Rs^3 (2 x 2 here, at each of the 2 phi around PhiSource). The
+    ! walls at RMin and RMax reflect; phi is periodic.
+    !
+    !            RMin = 2 Rs                         RMax = 240 Rs
+    !  theta          | 1   2   3   4   5   6   7   8   9  | iR
+    !   0 deg         +------------------------------------+ pole
+    !                 | .   .   .   .   .   .   .   .   .  |
+    !                 |                                    |
+    !                 | .   .   .   .   .   .   .   .   .  |
+    !                 |                                    |
+    !                 | .   .   .   .   .   x   x   .   .  |
+    !  52 deg         |                     *              | r = 40 Rs
+    !                 | .   .   .   .   .   x   x   .   .  |
+    !                 |                                    |
+    !                 | .   .   .   .   .   .   .   .   .  |
+    !                 |                                    |
+    !                 :                                    :
+    ! 180 deg         +------------------------------------+ pole
+    !                   D = kDperp*r**2 at the centers, growing with r
+    !                   ----------------------------------->
+    !
+    ! One call of the solver from t = 0 to tFinal = 5 s on the meshes
+    ! 9 x 10 x 18 (drawn), 18 x 20 x 36 and 36 x 40 x 72. Compared at
+    ! tFinal: f and the exact f at all centers (max, L1 and L2 errors,
+    ! mass error); plots on the shell r = rSource and along r and theta
+    ! through *.
 
     ! Units: lengths in Rs (the unit of the mesh in the #DIFFUSIONPERP
     ! command), angles in deg, time in s and kDperp in 1/s. The solver
@@ -1039,6 +1070,37 @@ contains
     ! (135 GB for 36 x 72 lines), so the test calls these init routines
     ! with nLine = 0 and allocates the line arrays with the same shapes. It
     ! sets the nodes in use only; the memory of the others is not touched.
+    !
+    ! Sketch: the base lines in a plane phi = const, unrolled (r to the
+    ! right, uniform in ln(r); theta down). o = node (nNode = 36 per
+    ! line, uniform in ln(r)); dotted: the shells r = RPerp_C(iR) of
+    ! the 9 x 10 x 18 mesh; * = a line meets a shell (Step 1 of
+    ! diffuseperp_distribution):
+    !
+    !     RMin = 2 Rs                                           RMax = 240 Rs
+    ! theta       iR =   1               2               3    ...     9
+    !    5 deg o---o---o-*-o---o---o---o-*-o---o---o---o-*--- ... --o-*-o---o
+    !          |         .               .               .            .     |
+    !   15 deg o---o---o-*-o---o---o---o-*-o---o---o---o-*--- ... --o-*-o---o
+    !          |         .               .               .            .     |
+    !   25 deg o---o---o-*-o---o---o---o-*-o---o---o---o-*--- ... --o-*-o---o
+    !     :    |         .               .               .            .     |
+    !          RMin wall                                            RMax wall
+    !
+    ! One coupled step of Dt, in the order of advance:
+    !
+    !   o lines --- 1 ---> o lines --- 2 ---> x mesh --- 2 ---> o lines
+    !
+    !   1: advance_reflecting_test_line on each line of this processor,
+    !      D = (1 - DPerpRatio)*Dpara along the line
+    !   2: diffuseperp_distribution on all processors: f to the mesh,
+    !      solver_fvm_diffuse3d with Dperp = DPerpRatio*Dpara in r,
+    !      theta and phi, and the change of f back to the line nodes
+    !
+    ! Cases (D/r**2 in 1/s)    1: lines   2: mesh   exact: kR     kA
+    !   coupled                  0.02       0.02           0.04   0.02
+    !   Dpara only               0.04       0              0.04   0
+    !   Dperp only               0          0.02           0.02   0.02
 
     use SP_ModSize, ONLY: nVertexMax
     use SP_ModGrid, ONLY: nLat, nLon, nLineAll, iLineAll0, nMu, &

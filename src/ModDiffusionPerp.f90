@@ -7,6 +7,96 @@ module SP_ModPerpDiffusion
   ! Dperp acts on the mu-averaged f on the spherical mesh. The additional
   ! source term is split into gain and relative loss rates and applied at
   ! every mu on the field lines.
+  !
+  ! Step 1, in a meridional plane unrolled: r to the right, latitude
+  ! up. Dotted: the sphere r = RPerp_C(iR) at the center of shell iR.
+  ! A field line (o = node) meets it at the point * between two
+  ! nodes (linear in r).
+  !
+  ! Sun   shell iR =  1           2             3       ...     nRPerp
+  !  |                .           .   o---------*-----o-----------*-------o
+  !  |                .   o-------*--/          .                 .
+  !  |         o------*--/        .             .                 .
+  !  |   o----/       .           .             .                 .
+  !  o--/             .           .             .                 .
+  !  o------o---------*-----o-----*-------o-----*---------o-------*-------o
+  !  o--\             .           .             .                 .
+  !  |   o----\       .           .             .                 .
+  !  |         o------*--\        .             .                 .
+  !  |                .   o-------*--\          .                 .
+  !  |                .           .   o---------*-----o-----------*-------o
+  !  +---------+-------------------------------------------------------+----> r
+  !         RMinPerp                                                RMaxPerp
+  !
+  ! Part of one shell iR, unrolled in phi (right) and theta (down).
+  ! *: intersection points (and the 2 poles if UsePoleTri); lines:
+  ! their triangles (build_trmesh); x: cell centers (ThetaPerp_C,
+  ! PhiPerp_C) of the uniform grid, nThetaPerp x nPhiPerp on every
+  ! shell (XyzPerp_CB).
+  !
+  !   *-----------------------*-----------------------------*     +--> phi
+  !   |  \                   /   \                        / |     |
+  !   |    \ x       x     / x     \ x       x       x /    |     v
+  !   |       \           /           \              /      |   theta
+  !   |         \       /               \         /         |
+  !   |      x     \ x /     x       x     \ x  /    x      |
+  !   |              *-----------------------*              |
+  !   |           /    \                  /     \           |
+  !   |      x /     x   \   x       x /     x     \ x      |
+  !   |     /             \         /                 \     |
+  !   |  /                  \    /                       \  |
+  !   *-----------------------*-----------------------------*
+  !
+  ! Flow of one call (o, * and x as above), with the arrays:
+  !
+  !   o line nodes                                     o line nodes
+  !   |   Distribution_CB, DPerp_CB                    ^   Distribution_CB
+  !   |                                                |
+  !   |   Step 1                                       |   Step 7
+  !   v                                                |
+  !   * intersections                                  * intersections
+  !   |   DistrR_IIBI, DPerp_IBI, XyzOrig_DII          ^   Gain_IV, LossRel_IV
+  !   |                                                |
+  !   |   Steps 2-3                                    |   Step 6
+  !   v                                                |
+  !   x cell centers --- Step 4 ---> x --- Step 5 ---> x
+  !     DPerp_4D,                    source_4D         Gain_4D,
+  !     DistrPerp_4D                                   LossRel_4D
+  !
+  ! Step 1: field lines => intersection points on multiple uniform layers
+  !   (intersect_surf: each rank does its own lines; rank 0 gets the
+  !   sum and broadcasts XyzOrig_DII)
+  ! Step 2: Get DPerp at the cell center (uniform grid; ONLY 1st time)
+  ! Step 3: Triangulation skeleton => Interpolate the VDF
+  !   (Steps 2-3 on rank 0: each x from the 3 corners * of its
+  !   triangle, f averaged over mu; then broadcast to all ranks)
+  ! Step 4: Solve DPerp on the spherical mesh by FVM
+  !   (in r, theta and phi; each rank does its contiguous shells
+  !   iRPerpStart_I(iProc) to iRPerpEnd_I(iProc), with a ghost shell
+  !   from each neighbor, and broadcasts its part of source_4D = df/dt)
+  ! Step 5: Additional source term
+  !   (every rank, all shells: split source_4D into Gain_4D >= 0 and
+  !   LossRel_4D <= 0, the loss divided by DistrOld_4D, the f before
+  !   Step 4)
+  ! Step 6: Return the rates from the mesh to the intersections
+  !   (each rank does its shells: each * from the 4 x around it,
+  !   bilinear; then broadcast to all ranks)
+  ! Step 7: Return the rates to the field-line nodes and apply them
+  !   (each rank does its own lines; at every mu
+  !   f = f*max(0, 1 + dt*LossRel) + dt*Gain)
+  ! Steps 1-2 run only if IsFirstCall; ModAdvance passes .true. on
+  ! every call.
+  !
+  ! Step 7 along one line, the inner boundary: f does not change
+  ! below RMinGhostPerp = 1.105 Rs or above RPerp_C(nRPerp); the
+  ! nodes from RMinGhostPerp up to RPerp_C(1) take the shell-1 rates,
+  ! and the other nodes are linear in r between the 2 shells around
+  ! them.
+  !
+  !  o----o----o----o----o----o--*-o----o----o--*-o---- ... -----o-*--o----o
+  !  | unchanged |    shell 1    |   linear in r between shells    | unchanged
+  !  +-----------+---------------+--------------+------ ... -------+-----> r
+  !        RMinGhostPerp     RPerp_C(1)     RPerp_C(2)      RPerp_C(nRPerp)
   use ModMpi
   use ModNumConst, ONLY: cPi, cTwoPi, cTiny
   use ModUtilities, ONLY: CON_stop
