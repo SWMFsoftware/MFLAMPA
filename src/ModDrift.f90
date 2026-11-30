@@ -3,295 +3,361 @@
 !  For more information, see http://csem.engin.umich.edu/tools/swmf
 module SP_ModDrift
 
-  ! Solve the drift term in the Parker equation
-  use ModMpi
-#ifdef OPENACC
-  use ModUtilities, ONLY: norm2
-#endif
-  use ModCosmicRay, ONLY: local_interstellar_spectrum
+  ! Spatial GCR drift at fixed momentum: v_d = (p*v/3q) curl(B/|B|^2).
+  ! Grid operator only. The transport driver does not yet supply B and f on
+  ! this mesh or remap the update back to field lines.
+  !
+  ! Steps (the same numbers and names are used in the report):
+  !   Step 1: Field to mesh. B at the edge midpoints, cell-average f
+  !           (transport driver; not yet wired)
+  !   Step 2: Edge circulations of B/|B|^2 (build_drift_mesh)
+  !   Step 3: Face integrals and cell volumes (build_drift_mesh)
+  !   Step 4: Face fluxes, scaled by p*v/(3*q) (iterate_drift)
+  !   Step 5: CFL limit on Dt (iterate_drift)
+  !   Step 6: Poisson-bracket update with ghost cells (iterate_drift)
+  !   Step 7: Mesh to field lines. Remap Delta f to the nodes
+  !           (transport driver; not yet wired)
+  ! Steps 2-3 run once per B snapshot; Steps 4-6 for each p and substep.
+  !
+  ! Computational grid. Storage order is (phi, theta, r) with indices
+  ! (i, j, k); cell (i,j,k) spans PhiFace_I(i:i+1), ThetaFace_I(j:j+1) and
+  ! RFace_I(k:k+1). One cell, unwrapped (+ = grid node):
+  !
+  !    (i,j+1,k+1) +-------P-------+     r (k)
+  !               /|              /|     ^
+  !              T |             T |     |   theta (j)
+  !             /  R            /  R     |  /
+  !  (i,j,k+1) +-------P-------+   |     | /
+  !            |   |     f     |   |     |/
+  !            |   +-------P---|---+     +-----> phi (i)
+  !            R  /            R  /
+  !            | T             | T
+  !            |/              |/
+  !    (i,j,k) +-------P-------+ (i+1,j,k)
+  !
+  ! R, T, P: edges along r, theta and phi. Step 1 supplies B at their
+  !   midpoints; Step 2 stores the circulation of B/|B|^2 on each edge.
+  !   The edges that start at node (i,j,k) are EdgeR_FFI(i,j,k),
+  !   EdgeTheta_FIF(i,j,k) and EdgePhi_IFF(i,j,k), sampled from
+  !   BxyzR_DIII(:,i,j,k), BxyzTheta_DIII(:,i,j,k) and BxyzPhi_DIII(:,i,j,k).
+  ! Faces: Step 3 sums the 4 edges around a face (right-hand rule about its
+  !   +phi, +theta or +r normal); Step 4 scales the sum to the flux Q. The
+  !   lower faces of cell (i,j,k) are CurlPhi_FII(i,j,k) (left),
+  !   CurlTheta_IFI(i,j,k) (front) and CurlR_IIF(i,j,k) (bottom).
+  ! f: cell average Distr_C(i,j,k) in the volume Volume_C(i,j,k); Step 6
+  !   returns its change Delta_C(i,j,k).
+  !
+  ! Meridional cut (fixed phi): each cell is a wedge, so its outer r face
+  ! is larger than its inner one. Volume_C is the exact wedge volume.
+  !
+  !        \_________/   r face k+1 (outer)
+  !         \       /
+  !          \  f  /     theta faces j and j+1 lie along the two rays
+  !           \___/      r face k (inner)
+  !            \ /
+  !             O        r = 0 (not part of the grid)
+  !
+  ! Rows j = 1 and j = nTheta touch a pole: their polar theta face and phi
+  ! edges have zero size, and all longitudes share one radial edge there.
+  ! Longitude is periodic; Step 6 fills ghost cells across the seam.
+  use, intrinsic :: ieee_arithmetic, ONLY: ieee_is_finite
+  use ModNumConst, ONLY: cPi, cTwoPi
   use ModPoissonBracket, ONLY: explicit
   use ModUtilities, ONLY: CON_stop
-  use SP_ModBc, ONLY: SpectralIndex, TypeLowerEndBc, TypeUpperEndBc
-  use SP_ModDistribution, ONLY: Distribution_CB, Momentum_G, SpeedSi_G, &
-       MomentumInjSi, Background_I
-  use SP_ModPerpDiffusion, ONLY: nRPerp, nThetaPerp, nPhiPerp, &
-       UseDiffusionPerp, RPerp_C, RPerp_F, ThetaPerp_F, XyzPerp_CB, Volume_CB
-  use SP_ModGrid, ONLY: nP, nMu
-  use SP_ModProc, ONLY: iProc, nProc, iComm, iError
-  use SP_ModSize, ONLY: nDim
-  use SP_ModUnit, ONLY: Si2Io_V, Io2Si_V, UnitX_, UnitEnergy_
 
   implicit none
+  private
 
-  PRIVATE ! Except
+  public :: read_param, init, build_drift_mesh, iterate_drift
 
-  SAVE
-
-  ! Public members:
-  public :: read_param, init, iterate_drift
-
-  ! Whether to include the drift term
   logical, public :: UseDrift = .false.
-  real, allocatable, dimension(:,:,:,:) :: Bxyz12_IN, Bxyz23_IN, Bxyz13_IN
+
+  ! Storage order is (phi, theta, r). A face entry is an oriented surface
+  ! integral of curl(B/|B|^2) [m/T], NOT a pointwise normal velocity. The
+  ! p*v/(3*q) factor changes with energy/species, not with position.
+  type, public :: DriftMesh
+     real, allocatable :: CurlPhi_FII(:,:,:), CurlTheta_IFI(:,:,:), CurlR_IIF(:,:,:)
+     real, allocatable :: Volume_C(:,:,:)  ! exact spherical cell volumes [m^3]
+  end type DriftMesh
 
 contains
   !============================================================================
   subroutine read_param(NameCommand)
     use ModReadParam, ONLY: read_var
-    character(len=*), intent(in) :: NameCommand ! From PARAM.in
-    character(len=*), parameter:: NameSub = 'read_param'
+    character(len=*), intent(in) :: NameCommand
     !--------------------------------------------------------------------------
     select case(NameCommand)
     case('#DRIFT')
        call read_var('UseDrift', UseDrift)
+       ! Reject activation before ModMain tries to initialize a shared mesh.
+       if(UseDrift) call init
     case default
-       call CON_stop('SP:'//NameSub//': unknown command '//NameCommand)
+       call CON_stop('SP_ModDrift: unknown command '//NameCommand)
     end select
   end subroutine read_param
   !============================================================================
   subroutine init
-    ! Initialize the arrays within the drift module
-    character(len=*), parameter:: NameSub = 'init'
-    !--------------------------------------------------------------------------
-    allocate(Bxyz12_IN(nDim, 0:nPhiPerp+1, 0:nThetaPerp+1, 1:nRPerp))
-    allocate(Bxyz23_IN(nDim, 1:nPhiPerp, 0:nThetaPerp+1, 0:nRPerp+1))
-    allocate(Bxyz13_IN(nDim, 0:nPhiPerp+1, 1:nThetaPerp, 0:nRPerp+1))
+    ! Keep the existing ModMain entry point. Do not silently accept #DRIFT T
+    ! when there is no advance/remap call in the production driver.
+    if(UseDrift) call CON_stop('SP_ModDrift: #DRIFT is not yet wired to the transport advance')
   end subroutine init
   !============================================================================
-  subroutine iterate_drift(CflIn, IsSteadyState)
-    ! Calculate the source term by the drift term, in the iterative mode
-
-    use ModConst, ONLY: cElectronCharge
-    use SP_ModTriangulate, ONLY: reset_intersect_surf, intersect_surf, &
-         build_trmesh, interpolate_trmesh, nTriMesh_I
-    use ModCoordTransform, ONLY: xyz_to_rlonlat
-    real, intent(in) :: CflIn
-    logical, intent(in) :: IsSteadyState
-    integer :: iPhi, iTheta, iR, iP, iMu, iPE
-    real :: Br, Btheta, Bphi
-    ! {f; ~H_r}_{theta, phi}, phi=1, theta=2
-    real :: Hamiltonian12_N(-1:nPhiPerp+1, -1:nThetaPerp+1, 1:nRPerp)
-    ! {f; ~H_phi}_{r, theta}, theta=2, r=3
-    real :: Hamiltonian23_N(1:nPhiPerp, -1:nThetaPerp+1, -1:nRPerp+1)
-    ! {f; ~H_theta}_{phi, r}, phi=1, r=3
-    real :: Hamiltonian13_N(-1:nPhiPerp+1, 1:nThetaPerp, -1:nRPerp+1)
-    ! The Distribution function in 5D
-    real :: DistrPerp_5D(0:nP+1, 1:nMu, nPhiPerp, nThetaPerp, nRPerp)
-    ! The lower and upper BCs
-    real :: LowerEndBc_I(1:nP), UpperEndBc_I(1:nP)
-    ! Extended array for distribution function
-    real :: VDF_G(0:nP+1, 1:nMu, -1:nPhiPerp+2, -1:nThetaPerp+2, -1:nRPerp+2)
-    ! Advection term
-    real :: Source_C(nP, nMu, nPhiPerp, nThetaPerp, nRPerp)
-    ! Time step
-    real :: Dt_C(nP, nMu, nPhiPerp, nThetaPerp, nRPerp)
+  subroutine build_drift_mesh(RFace_I, ThetaFace_I, PhiFace_I, &
+       BxyzR_DIII, BxyzTheta_DIII, BxyzPhi_DIII, Mesh, BMinSi)
+    ! Steps 2-3 (see the module header), once per magnetic-field snapshot.
+    ! The caller samples all three Cartesian components of B [T] at each
+    ! edge midpoint. If regridding, interpolate B before projecting or dividing
+    ! by |B|^2. PhiFace_I includes both endpoints of one turn, but the B arrays
+    ! store the periodic seam only once. Distances are in m, angles in rad.
+    real, intent(in) :: RFace_I(:), ThetaFace_I(:), PhiFace_I(:)
+    real, intent(in) :: BxyzR_DIII(:,:,:,:), BxyzTheta_DIII(:,:,:,:), BxyzPhi_DIII(:,:,:,:)
+    type(DriftMesh), intent(out) :: Mesh
+    real, optional, intent(in) :: BMinSi  ! floor for |B| in denominator [T]
+    integer :: nPhi, nTheta, nR, i, j, k, iNext
+    real :: BFloor, BPole_D(3), Chord_D(3), Phi, Theta, R, dR, dR3, dCos, TolAngle
+    real, allocatable :: dPhi_I(:), dTheta_I(:), SinTheta_F(:), Theta_C(:)
+    real, allocatable :: EdgeR_FFI(:,:,:), EdgeTheta_FIF(:,:,:), EdgePhi_IFF(:,:,:)
     !--------------------------------------------------------------------------
+    ! Inputs from Step 1 (caller): check the grid and the edge-midpoint B.
+    nPhi = size(PhiFace_I)-1; nTheta = size(ThetaFace_I)-1; nR = size(RFace_I)-1
+    if(min(nPhi,nTheta,nR) < 2) call CON_stop('SP_ModDrift: need at least two cells per direction')
+    if(any(shape(BxyzR_DIII) /= [3,nPhi,nTheta+1,nR]) .or. &
+         any(shape(BxyzTheta_DIII) /= [3,nPhi,nTheta,nR+1]) .or. &
+         any(shape(BxyzPhi_DIII) /= [3,nPhi,nTheta+1,nR+1])) &
+         call CON_stop('SP_ModDrift: wrong shape for edge B')
+    if(.not. all(ieee_is_finite(RFace_I)) .or. .not. all(ieee_is_finite(ThetaFace_I)) .or. &
+         .not. all(ieee_is_finite(PhiFace_I))) call CON_stop('SP_ModDrift: nonfinite grid coordinate')
+    if(RFace_I(1) <= 0.0 .or. any(RFace_I(2:) <= RFace_I(:nR)) .or. &
+         any(ThetaFace_I(2:) <= ThetaFace_I(:nTheta)) .or. &
+         any(PhiFace_I(2:) <= PhiFace_I(:nPhi))) call CON_stop('SP_ModDrift: invalid face ordering')
+    TolAngle = 64.0*epsilon(1.0)*cTwoPi
+    if(abs(ThetaFace_I(1)) > TolAngle .or. abs(ThetaFace_I(nTheta+1)-cPi) > TolAngle .or. &
+         ThetaFace_I(2) <= 0.0 .or. ThetaFace_I(nTheta) >= cPi .or. &
+         abs(PhiFace_I(nPhi+1)-PhiFace_I(1)-cTwoPi) > TolAngle) &
+         call CON_stop('SP_ModDrift: expected colatitude 0 to pi and one longitude turn')
+    BFloor = 0.0
+    if(present(BMinSi)) BFloor = BMinSi
+    if(.not. ieee_is_finite(BFloor)) call CON_stop('SP_ModDrift: nonfinite BMinSi')
+    if(BFloor < 0.0) call CON_stop('SP_ModDrift: negative BMinSi')
 
-    if(.not. UseDiffusionPerp) then
-       ! In the 1st call: we set up the skeleton
-       ! Step 1: field lines => intersection points on multiple uniform layers
-       ! here, iProc is for field lines, not for sub-slices/layers.
-       ! In fact, this step of getting the intersection points is needed ONLY
-       ! the 1st time, since MHData would be changed every coupling interval.
-       call reset_intersect_surf(nRPerp)
-       do iR = 1, nRPerp
-          call intersect_surf(RPerp_C(iR)*Si2Io_V(UnitX_), 0, iR)
-       end do
-       if(nProc > 1) then
-          do iPE = 0, nProc-1
-             call MPI_BCAST(nTriMesh_I, nRPerp, &
-                  MPI_INTEGER, iPE, iComm, iError)
+    allocate(dPhi_I(nPhi), dTheta_I(nTheta), SinTheta_F(nTheta+1), Theta_C(nTheta))
+    dPhi_I = PhiFace_I(2:) - PhiFace_I(:nPhi)
+    dTheta_I = ThetaFace_I(2:) - ThetaFace_I(:nTheta)
+    dTheta_I(1) = ThetaFace_I(2); dTheta_I(nTheta) = cPi-ThetaFace_I(nTheta)
+    SinTheta_F = sin(ThetaFace_I); SinTheta_F(1) = 0.0; SinTheta_F(nTheta+1) = 0.0
+    Theta_C = 0.5*(ThetaFace_I(:nTheta) + ThetaFace_I(2:))
+    ! The two polar colatitudes are exact in the metric, even for rounded input.
+    Theta_C(1) = 0.5*ThetaFace_I(2)
+    Theta_C(nTheta) = 0.5*(ThetaFace_I(nTheta) + cPi)
+    allocate(EdgeR_FFI(nPhi,nTheta+1,nR), EdgeTheta_FIF(nPhi,nTheta,nR+1), &
+         EdgePhi_IFF(nPhi,nTheta+1,nR+1))
+
+    ! Step 2: Edge circulations of B/|B|^2 along the oriented chords.
+    ! Edge cochains: approximate integral (B/|B|^2) . dx by midpoint B/|B|^2
+    ! dotted with the oriented chord. The chord integrates a constant Cartesian
+    ! vector exactly; on a smooth field the rule is second-order on curved edges.
+    if(.not. all(ieee_is_finite(BxyzR_DIII))) call CON_stop('SP_ModDrift: nonfinite radial-edge B')
+    do k = 1, nR
+       dR = RFace_I(k+1) - RFace_I(k)
+       do j = 2, nTheta
+          do i = 1, nPhi
+             Phi = PhiFace_I(i)
+             Chord_D = dR*[SinTheta_F(j)*cos(Phi), SinTheta_F(j)*sin(Phi), cos(ThetaFace_I(j))]
+             EdgeR_FFI(i,j,k) = edge_circulation(BxyzR_DIII(:,i,j,k), Chord_D, BFloor)
           end do
-       end if
-    end if
-
-    ! Step 2: Triangulation skeleton => Interpolate the VDF
-    if(iProc == 0) then
-       do iR = 1, nRPerp
-          call build_trmesh(iR)
-          do iTheta = 1, nThetaPerp
-             do iPhi = 1, nPhiPerp
-                ! Get VDF at the cell center in the uniform grid
-                call interpolate_trmesh(XyzPerp_CB(:, &
-                     iPhi,iTheta,iR)*Si2Io_V(UnitX_), &
-                     iRIn=iR, DistrInterp_II=DistrPerp_5D(:,:,iPhi,iTheta,iR))
-             end do
+       end do
+       ! At each pole all longitudes share one physical radial edge. Average
+       ! redundant Cartesian samples there and broadcast the same circulation.
+       BPole_D = sum(BxyzR_DIII(:,:,1,k)/real(nPhi), DIM=2)
+       EdgeR_FFI(:,1,k) = edge_circulation(BPole_D, [0.0,0.0,dR], BFloor)
+       BPole_D = sum(BxyzR_DIII(:,:,nTheta+1,k)/real(nPhi), DIM=2)
+       EdgeR_FFI(:,nTheta+1,k) = edge_circulation(BPole_D, [0.0,0.0,-dR], BFloor)
+    end do
+    EdgePhi_IFF = 0.0  ! the phi edges at the poles have zero length
+    do k = 1, nR+1
+       R = RFace_I(k)
+       do j = 1, nTheta
+          Theta = Theta_C(j)
+          do i = 1, nPhi
+             Phi = PhiFace_I(i)
+             Chord_D = 2.0*R*sin(0.5*dTheta_I(j))* &
+                  [cos(Theta)*cos(Phi), cos(Theta)*sin(Phi), -sin(Theta)]
+             EdgeTheta_FIF(i,j,k) = edge_circulation(BxyzTheta_DIII(:,i,j,k), Chord_D, BFloor)
           end do
        end do
-    end if
-    ! Broadcast Dperp coefficient to all processes
-    if(nProc > 1) then
-       do iPE = 0, nProc-1
-          call MPI_BCAST(DistrPerp_5D, nPhiPerp*nThetaPerp*nRPerp* &
-               (nP+2)*nMu, MPI_REAL, iPE, iComm, iError)
-       end do
-    end if
-    ! Get the VDF_G with extended grids with ghost cells for the drift term
-    call set_VDF_uniform
-
-    Source_C = 0.0; Dt_C = 0.0
-    ! Step 3: Calculate the source term by the drift term
-    do iP = 1, nP
-       call calc_hamiltonian_12(iP)
-       call calc_hamiltonian_23(iP)
-       call calc_hamiltonian_13(iP)
-       do iMu = 1, nMu
-          call explicit(nPhiPerp, nThetaPerp, nRPerp, &
-               VDF_G(iP,iMu,:,:,:), Volume_CB, Source_C(iP,iMu,:,:,:), &
-               Hamiltonian12_N=Hamiltonian12_N, &
-               Hamiltonian13_N=Hamiltonian13_N, &
-               Hamiltonian23_N=Hamiltonian23_N, &
-               CFLIn=CflIn, IsSteadyState=IsSteadyState, &
-               DtOut_C=Dt_C(iP,iMu,:,:,:))
+       do j = 2, nTheta
+          do i = 1, nPhi
+             Phi = PhiFace_I(i) + 0.5*dPhi_I(i)
+             Chord_D = 2.0*R*SinTheta_F(j)*sin(0.5*dPhi_I(i))*[-sin(Phi),cos(Phi),0.0]
+             EdgePhi_IFF(i,j,k) = edge_circulation(BxyzPhi_DIII(:,i,j,k), Chord_D, BFloor)
+          end do
        end do
     end do
 
-  contains
-    !==========================================================================
-    subroutine set_VDF_uniform
-      ! We need the VDF on extended grids with 2 layers of ghost cells in the
-      ! uniform grid to solve the drift term, like setting up VDF_G along lines
+    ! Step 3: Face integrals (discrete Stokes) and exact cell volumes.
+    allocate(Mesh%Volume_C(nPhi,nTheta,nR), Mesh%CurlPhi_FII(nPhi,nTheta,nR), &
+         Mesh%CurlTheta_IFI(nPhi,nTheta+1,nR), Mesh%CurlR_IIF(nPhi,nTheta,nR+1))
+    ! Discrete Stokes: sum the four oriented edges once per face. The discrete
+    ! divergence of these face integrals telescopes (boundary of a boundary).
+    do k = 1, nR+1
+       do j = 1, nTheta
+          do i = 1, nPhi
+             iNext = modulo(i,nPhi) + 1
+             Mesh%CurlR_IIF(i,j,k) = (EdgePhi_IFF(i,j+1,k)-EdgePhi_IFF(i,j,k)) &
+                  - (EdgeTheta_FIF(iNext,j,k)-EdgeTheta_FIF(i,j,k))
+          end do
+       end do
+    end do
+    Mesh%CurlTheta_IFI = 0.0  ! pole faces have zero area (and zero circulation)
+    do k = 1, nR
+       do j = 2, nTheta
+          do i = 1, nPhi
+             iNext = modulo(i,nPhi) + 1
+             Mesh%CurlTheta_IFI(i,j,k) = (EdgeR_FFI(iNext,j,k)-EdgeR_FFI(i,j,k)) &
+                  - (EdgePhi_IFF(i,j,k+1)-EdgePhi_IFF(i,j,k))
+          end do
+       end do
+       dR = RFace_I(k+1) - RFace_I(k)
+       dR3 = dR*(RFace_I(k+1)**2 + RFace_I(k+1)*RFace_I(k) + RFace_I(k)**2)/3.0
+       do j = 1, nTheta
+          dCos = 2.0*sin(Theta_C(j))*sin(0.5*dTheta_I(j))
+          Mesh%Volume_C(:,j,k) = dR3*dCos*dPhi_I
+          Mesh%CurlPhi_FII(:,j,k) = (EdgeTheta_FIF(:,j,k+1)-EdgeTheta_FIF(:,j,k)) &
+               - (EdgeR_FFI(:,j+1,k)-EdgeR_FFI(:,j,k))
+       end do
+    end do
+    if(.not. all(ieee_is_finite(Mesh%Volume_C)) .or. any(Mesh%Volume_C <= 0.0)) &
+         call CON_stop('SP_ModDrift: invalid cell volume')
+  end subroutine build_drift_mesh
+  !============================================================================
+  real function edge_circulation(B_D, Chord_D, BFloor) result(Integral)
+    real, intent(in) :: B_D(3), Chord_D(3), BFloor
+    real :: Scale, BScaled_D(3), Denom
+    !--------------------------------------------------------------------------
+    if(.not. all(ieee_is_finite(B_D))) call CON_stop('SP_ModDrift: nonfinite edge B')
+    Scale = max(maxval(abs(B_D)), BFloor)
+    if(Scale <= 0.0) call CON_stop('SP_ModDrift: B=0 at an edge; supply a physical BMinSi or revise B')
+    ! Scale the denominator before squaring to avoid underflow for small B.
+    BScaled_D = B_D/Scale
+    Denom = max(sum(BScaled_D**2), (BFloor/Scale)**2)
+    Integral = (dot_product(BScaled_D,Chord_D)/Denom)/Scale
+    if(.not. ieee_is_finite(Integral)) call CON_stop('SP_ModDrift: nonfinite edge circulation')
+  end function edge_circulation
+  !============================================================================
+  subroutine iterate_drift(Mesh, MomentumSi, SpeedSi, ChargeSi, CflIn, Dt, &
+       Distr_C, Delta_C, LowerBc_II, UpperBc_II)
+    ! Steps 4-6 (see the module header), for one momentum and substep.
+    ! One time-accurate drift substep on the mesh, at one p for isotropic f.
+    ! Return f(t+Dt)-f(t), not df/dt; Dt is reduced to satisfy the CFL bound.
+    ! To advance multiple p bins on a common clock the caller must use a
+    ! common step that satisfies the CFL bounds for all bins (or subcycle).
+    type(DriftMesh), intent(in) :: Mesh
+    real, intent(in) :: MomentumSi, SpeedSi, ChargeSi, CflIn
+    real, intent(inout) :: Dt
+    real, intent(in) :: Distr_C(:,:,:)
+    real, intent(out) :: Delta_C(:,:,:)
+    real, optional, intent(in) :: LowerBc_II(:,:), UpperBc_II(:,:)
+    integer :: nPhi, nTheta, nR, i, j, k, iSrc, jSrc, kSrc
+    real :: FluxScale, RateMax, Rate
+    real, allocatable :: Distr_G(:,:,:), Volume_G(:,:,:)
+    real, allocatable :: QPhi_FII(:,:,:), QTheta_IFI(:,:,:), QR_IIF(:,:,:)
+    !--------------------------------------------------------------------------
+    if(.not. all(ieee_is_finite([MomentumSi,SpeedSi,ChargeSi,CflIn,Dt]))) &
+         call CON_stop('SP_ModDrift: nonfinite p, v, q, CFL or Dt')
+    if(ChargeSi == 0.0 .or. min(MomentumSi,SpeedSi,Dt) < 0.0 .or. &
+         CflIn <= 0.0 .or. CflIn > 1.0) call CON_stop('SP_ModDrift: invalid p, v, q, CFL or Dt')
+    if(.not. allocated(Mesh%Volume_C) .or. .not. allocated(Mesh%CurlPhi_FII) .or. &
+         .not. allocated(Mesh%CurlTheta_IFI) .or. .not. allocated(Mesh%CurlR_IIF)) &
+         call CON_stop('SP_ModDrift: build mesh before iterating')
+    if(any(shape(Distr_C) /= shape(Mesh%Volume_C)) .or. any(shape(Delta_C) /= shape(Distr_C))) &
+         call CON_stop('SP_ModDrift: f shape differs from drift mesh')
+    if(.not. all(ieee_is_finite(Distr_C))) call CON_stop('SP_ModDrift: nonfinite mesh f')
+    if(any(Distr_C < 0.0)) call CON_stop('SP_ModDrift: negative mesh f')
 
-      !------------------------------------------------------------------------
-      VDF_G(0:nP+1, 1:nMu, 1:nPhiPerp, 1:nThetaPerp, 1:nRPerp) = &
-           DistrPerp_5D(0:nP+1, 1:nMu, 1:nPhiPerp, 1:nThetaPerp, 1:nRPerp)
+    Delta_C = 0.0
+    if(Dt == 0.0 .or. MomentumSi == 0.0 .or. SpeedSi == 0.0) RETURN
+    ! Step 4: Face fluxes Q = (p*v/(3*q))*(face integral) [m^3/s].
+    FluxScale = (MomentumSi/ChargeSi)*(SpeedSi/3.0)  ! SI [T m^2/s]; keep sign(q)
+    if(.not. ieee_is_finite(FluxScale)) call CON_stop('SP_ModDrift: nonfinite drift scale')
+    nPhi = size(Distr_C,1); nTheta = size(Distr_C,2); nR = size(Distr_C,3)
+    if(present(LowerBc_II)) call check_boundary(LowerBc_II, nPhi, nTheta)
+    if(present(UpperBc_II)) call check_boundary(UpperBc_II, nPhi, nTheta)
 
-      do iTheta = 1, nThetaPerp
-         do iPhi = 1, nPhiPerp
-            call set_VDF_lowerBC_uniform(iTheta, iPhi)
-            VDF_G(1:nP, 1:nMu, iPhi, iTheta, 0) = spread( &
-                 max(LowerEndBc_I, Background_I(1:nP)), DIM=2, NCOPIES=nMu)
-            VDF_G(0, 1:nMu, iPhi, iTheta, 0) = max( &
-                 VDF_G(0, 1:nMu, iPhi, iTheta, 1), Background_I(0))
-            VDF_G(nP+1, 1:nMu, iPhi, iTheta, 0) = max( &
-                 VDF_G(nP+1, 1:nMu, iPhi, iTheta, 1), Background_I(nP+1))
-            call set_VDF_upperBC_uniform(iTheta, iPhi)
-            VDF_G(1:nP, 1:nMu, iPhi, iTheta, nRPerp+1) = spread( &
-                 max(UpperEndBc_I, Background_I(1:nP)), DIM=2, NCOPIES=nMu)
-            VDF_G(0, 1:nMu, iPhi, iTheta, nRPerp+1) = max( &
-                 VDF_G(0, 1:nMu, iPhi, iTheta, nRPerp), Background_I(0))
-            VDF_G(nP+1, 1:nMu, iPhi, iTheta, nRPerp+1) = max( &
-                 VDF_G(nP+1, 1:nMu, iPhi, iTheta, nRPerp), Background_I(nP+1))
-         end do
-      end do
+    ! Prescribed face increments for ModPoissonBracket's (phi,theta,r)
+    ! ordering. Its index i=0 denotes the lower face of physical cell i=1;
+    ! similarly for j and k. The argument is area*normal velocity [m^3/s].
+    allocate(QPhi_FII(-1:nPhi+1,0:nTheta+1,0:nR+1), &
+         QTheta_IFI(0:nPhi+1,-1:nTheta+1,0:nR+1), &
+         QR_IIF(0:nPhi+1,0:nTheta+1,-1:nR+1))
+    QPhi_FII = 0.0; QTheta_IFI = 0.0; QR_IIF = 0.0
+    do i = -1, nPhi+1
+       QPhi_FII(i,1:nTheta,1:nR) = FluxScale*Mesh%CurlPhi_FII(modulo(i,nPhi)+1,:,:)
+    end do
+    do i = 0, nPhi+1
+       iSrc = modulo(i-1,nPhi)+1
+       QTheta_IFI(i,0:nTheta,1:nR) = FluxScale*Mesh%CurlTheta_IFI(iSrc,:,:)
+       QR_IIF(i,1:nTheta,0:nR) = FluxScale*Mesh%CurlR_IIF(iSrc,:,:)
+    end do
+    ! Continue only the normal flux into each radial ghost strip. There
+    ! are no transverse fluxes in that strip or through either pole.
+    QR_IIF(:,:, -1) = QR_IIF(:,:,0)
+    QR_IIF(:,:,nR+1) = QR_IIF(:,:,nR)
+    if(.not. all(ieee_is_finite(QPhi_FII)) .or. .not. all(ieee_is_finite(QTheta_IFI)) .or. &
+         .not. all(ieee_is_finite(QR_IIF))) call CON_stop('SP_ModDrift: nonfinite face flux')
 
-      ! Add a second layer of the ghost cells along R:
-      VDF_G(:, :, :, :,       -1) = VDF_G(:, :, :, :,        0)
-      VDF_G(:, :, :, :, nRPerp+2) = VDF_G(:, :, :, :, nRPerp+1)
-      ! Add two layers of the ghost cells along Theta:
-      VDF_G(:, :, :, -1:0, :)  = VDF_G(:, :, :, nThetaPerp-1:nThetaPerp, :)
-      VDF_G(:, :, :, nThetaPerp+1:nThetaPerp+2, :) = VDF_G(:, :, :, 1:2, :)
-      ! Add two layers of the ghost cells along Phi:
-      VDF_G(:, :, -1:0, :, :)  = VDF_G(:, :, nPhiPerp-1:nPhiPerp, :, :)
-      VDF_G(:, :, nPhiPerp+1:nPhiPerp+2, :, :) = VDF_G(:, :, 1:2, :, :)
+    ! Step 5: CFL limit: lower Dt if the incoming-flux rate requires it.
+    ! Same incoming-flux CFL rate as the bracket solver, before any tiny
+    ! flux clipping in that solver. No division by zero for a zero curl.
+    RateMax = 0.0
+    do k = 1, nR; do j = 1, nTheta; do i = 1, nPhi
+       Rate = (max(0.0,QPhi_FII(i-1,j,k)) + max(0.0,-QPhi_FII(i,j,k)) &
+             + max(0.0,QTheta_IFI(i,j-1,k)) + max(0.0,-QTheta_IFI(i,j,k)) &
+             + max(0.0,QR_IIF(i,j,k-1)) + max(0.0,-QR_IIF(i,j,k)))/Mesh%Volume_C(i,j,k)
+       RateMax = max(RateMax,Rate)
+    end do; end do; end do
+    if(RateMax == 0.0) RETURN
+    if(.not. ieee_is_finite(RateMax)) call CON_stop('SP_ModDrift: nonfinite CFL rate')
+    if(Dt >= 1.0) then
+       if(RateMax > CflIn/Dt) Dt = CflIn/RateMax
+    else
+       if(Dt*RateMax > CflIn) Dt = CflIn/RateMax
+    end if
 
-    end subroutine set_VDF_uniform
-    !==========================================================================
-    subroutine set_VDF_lowerBC_uniform(iTheta, iPhi)
-      integer, intent(in) :: iTheta, iPhi
-      character(len=*), parameter:: NameSub = 'set_VDF_lowerBC_uniform'
-      !------------------------------------------------------------------------
-      select case(trim(TypeLowerEndBc))
-      case('inject')
-         LowerEndBc_I = DistrPerp_5D(0, nMu, iPhi, iTheta, 1) &
-              /Momentum_G(1:nP)**SpectralIndex
-      case('float')
-         LowerEndBc_I = DistrPerp_5D(1:nP, nMu, iPhi, iTheta, 1)
-      case('escape')
-         LowerEndBc_I = Background_I(1:nP)
-      case default
-         call CON_stop(NameSub//&
-              ': Unknown type of lower end BC '//TypeLowerEndBc)
-      end select
-    end subroutine set_VDF_lowerBC_uniform
-    !==========================================================================
-    subroutine set_VDF_upperBC_uniform(iTheta, iPhi)
-      integer, intent(in) :: iTheta, iPhi
-      character(len=*), parameter:: NameSub = 'set_VDF_upperBC_uniform'
-      !------------------------------------------------------------------------
-      select case(trim(TypeUpperEndBc))
-      case('float')
-         UpperEndBc_I = DistrPerp_5D(1:nP, nMu, iPhi, iTheta, nRPerp)
-      case('escape')
-         UpperEndBc_I = Background_I(1:nP)
-      case('lism')
-         call local_interstellar_spectrum(     &
-              nP = nP,                         & ! # of grid points
-              MomentumSi_I = Momentum_G(1:nP)* &
-              MomentumInjSi,                   & ! momentum (SI) in grid points
-              XyzSi_D = XyzPerp_CB(:, iPhi, iTheta, nRPerp), &  ! Coords
-              DistTimesP2Si_I = UpperEndBc_I)
-         ! Now, in UpperEndBc_I there is Distribution[Si]*Momentum[Si]**2
-         ! Our Momentum_G is MomentumSi_I/MomentumInjSi
-         ! So, UpperEndBc_I is Distribution[Si]*MomentumInjSi**2*Momentum_G**2
-         ! The distribution used in our code is
-         ! Distribution[Si]*MomentumInjSi**2*Io2Si_V(UnitEnergy_)
-         UpperEndBc_I = (UpperEndBc_I/Momentum_G(1:nP)**2)*Io2Si_V(UnitEnergy_)
-      end select
-    end subroutine set_VDF_upperBC_uniform
-    !==========================================================================
-    subroutine calc_hamiltonian_23(iP)
-      ! Calculate {f; ~H_phi}_{r, theta}, theta=2, r=3; H23 = -(~H_phi)
-      integer, intent(in) :: iP
-      !------------------------------------------------------------------------
-      ! Loop over all grid points
-      do iR = 0, nRPerp+1
-         do iTheta = 0, nThetaPerp+1
-            do iPhi = 1, nPhiPerp
-               ! Convert to spherical components
-               call xyz_to_rlonlat(Bxyz23_IN(:,iPhi,iTheta,iR), &
-                    Br, Btheta, Bphi)
-               ! Hamiltonian23_N = -[r*sin(theta) * p*v/(3*q) * Bphi/B**2]
-               Hamiltonian23_N(iPhi,iTheta,iR) = &
-                    -RPerp_F(iR)*sin(ThetaPerp_F(iTheta))* &
-                    Momentum_G(iP)*SpeedSi_G(iP)/(3.0*cElectronCharge)* &
-                    Bphi/norm2(Bxyz23_IN(:,iPhi,iTheta,iR))
-            end do
-         end do
-      end do
-    end subroutine calc_hamiltonian_23
-    !==========================================================================
-    subroutine calc_hamiltonian_12(iP)
-      ! Calculate {f; ~H_r}_{theta, phi}, phi=1, theta=2; H12 = -(~H_r)
-      integer, intent(in) :: iP
-      !------------------------------------------------------------------------
-      ! Loop over all grid points
-      do iR = 1, nRPerp
-         do iTheta = 0, nThetaPerp+1
-            do iPhi = 0, nPhiPerp+1
-               ! Convert to spherical components
-               call xyz_to_rlonlat(Bxyz12_IN(:,iPhi,iTheta,iR), &
-                    Br, Btheta, Bphi)
-               ! Hamiltonian12_N = -[p*v/(3*q) * Br/B**2]
-               Hamiltonian12_N(iPhi,iTheta,iR) = &
-                    -Momentum_G(iP)*SpeedSi_G(iP)/(3.0*cElectronCharge)* &
-                    Br/norm2(Bxyz12_IN(:,iPhi,iTheta,iR))
-            end do
-         end do
-      end do
-    end subroutine calc_hamiltonian_12
-    !==========================================================================
-    subroutine calc_hamiltonian_13(iP)
-      ! Calculate {f; ~H_theta}_{phi, r}, phi=1, r=3; H13 = ~H_theta
-      integer, intent(in) :: iP
-      !------------------------------------------------------------------------
-      ! Loop over all grid points
-      do iR = 0, nRPerp+1
-         do iTheta = 1, nThetaPerp
-            do iPhi = 0, nPhiPerp+1
-               ! Convert to spherical components
-               call xyz_to_rlonlat(Bxyz13_IN(:,iPhi,iTheta,iR), &
-                    Br, Btheta, Bphi)
-               ! Hamiltonian13_N = r* p*v/(3*q) * Btheta/B**2
-               Hamiltonian13_N(iPhi,iTheta,iR) = RPerp_F(iR)* &
-                    Momentum_G(iP)*SpeedSi_G(iP)/(3.0*cElectronCharge)* &
-                    Btheta/norm2(Bxyz13_IN(:,iPhi,iTheta,iR))
-            end do
-         end do
-      end do
-    end subroutine calc_hamiltonian_13
-    !==========================================================================
+    ! Step 6: Poisson-bracket update: fill ghost cells, then call the solver.
+    allocate(Distr_G(-1:nPhi+2,-1:nTheta+2,-1:nR+2), &
+         Volume_G(0:nPhi+1,0:nTheta+1,0:nR+1))
+    do k = -1, nR+2; do j = -1, nTheta+2; do i = -1, nPhi+2
+       ! Longitude alone is periodic. The polar rows just pad the stencil
+       ! (their normal flux vanishes). Float radially unless given a fixed
+       ! exterior spectrum. The exterior f is used at radial inflow faces.
+       iSrc = modulo(i-1,nPhi)+1
+       jSrc = max(1,min(j,nTheta)); kSrc = max(1,min(k,nR))
+       Distr_G(i,j,k) = Distr_C(iSrc,jSrc,kSrc)
+       ! Limiters read downwind ghosts too. Keep the floated state at outflow.
+       if(k < 1 .and. present(LowerBc_II)) then
+          if(QR_IIF(iSrc,jSrc,0) > 0.0) Distr_G(i,j,k) = LowerBc_II(iSrc,jSrc)
+       end if
+       if(k > nR .and. present(UpperBc_II)) then
+          if(QR_IIF(iSrc,jSrc,nR) < 0.0) Distr_G(i,j,k) = UpperBc_II(iSrc,jSrc)
+       end if
+       if(i >= 0 .and. i <= nPhi+1 .and. j >= 0 .and. j <= nTheta+1 .and. k >= 0 .and. k <= nR+1) &
+            Volume_G(i,j,k) = Mesh%Volume_C(iSrc,jSrc,kSrc)
+    end do; end do; end do
+    ! Use the existing limited Poisson-bracket update with pre-integrated
+    ! face increments. Do not use its steady-state/local pseudo-time mode.
+    call explicit(nPhi, nTheta, nR, Distr_G, Volume_G, Delta_C, &
+         dHamiltonian01_FX=QPhi_FII, dHamiltonian02_FY=QTheta_IFI, dHamiltonian03_FZ=QR_IIF, &
+         DtIn=Dt, IsPeriodicIn_D=[.true.,.false.,.false.])
+    ! Step 7 (Mesh to field lines) belongs to the caller: remap Delta_C.
   end subroutine iterate_drift
   !============================================================================
+  subroutine check_boundary(Bc_II, nPhi, nTheta)
+    real, intent(in) :: Bc_II(:,:)
+    integer, intent(in) :: nPhi, nTheta
+    !--------------------------------------------------------------------------
+    if(any(shape(Bc_II) /= [nPhi,nTheta])) call CON_stop('SP_ModDrift: wrong radial boundary shape')
+    if(.not. all(ieee_is_finite(Bc_II))) call CON_stop('SP_ModDrift: nonfinite radial boundary f')
+    if(any(Bc_II < 0.0)) call CON_stop('SP_ModDrift: negative radial boundary f')
+  end subroutine check_boundary
+  !============================================================================
 end module SP_ModDrift
-!==============================================================================
