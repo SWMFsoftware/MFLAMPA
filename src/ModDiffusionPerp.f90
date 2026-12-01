@@ -86,6 +86,10 @@ module SP_ModPerpDiffusion
   !   f = f*max(0, 1 + dt*LossRel) + dt*Gain)
   ! Steps 1-2 run only if IsFirstCall; ModAdvance passes .true. on
   ! every call.
+  ! Public routines of the steps, also called by the drift test of
+  ! test_transport.f90: Step 1 interp_distr_intersect, Step 3
+  ! interp_distr_uniform, Steps 5-7 apply_source_linenode, Step 6
+  ! interp_source_intersect and Step 7 interp_source_linenode.
   !
   ! Step 7 along one line, the inner boundary: f does not change
   ! below RMinGhostPerp = 1.105 Rs or above RPerp_C(nRPerp); the
@@ -118,6 +122,10 @@ module SP_ModPerpDiffusion
   public :: read_param, init, diffuseperp_distribution, &
        interp_source_intersect, interp_source_linenode
   public :: solver_fvm_diffuse3d ! 3D FVM solver (test_transport.f90)
+  ! Steps 1, 3 and 5-7 of diffuseperp_distribution (line f to the
+  ! uniform grid, and a grid change back to the line nodes)
+  public :: interp_distr_intersect, interp_distr_uniform, &
+       apply_source_linenode
   ! Diffusion in space
   interface diffuseperp_distribution
      ! Global time step Dt
@@ -406,8 +414,7 @@ contains
   subroutine diffuseperp_distribution_c(IsFirstCall, dtIn_CB)
     ! cross-field (perpendicular) diffusion related steps and manipulations
 
-    use SP_ModTriangulate, ONLY: reset_intersect_surf, intersect_surf, &
-         build_trmesh, interpolate_trmesh, nTriMesh_I, XyzOrig_DII
+    use SP_ModTriangulate, ONLY: build_trmesh, interpolate_trmesh
 
     ! inputs
     logical, intent(in) :: IsFirstCall
@@ -420,15 +427,9 @@ contains
          :: DistrPerp_4D, source_4D
     ! DPerp coefficients (4D)
     real :: DPerp_4D(nP, nPhiPerp, nThetaPerp, nRPerp)
-    ! Positivity-preserving coupling: grid f before the sub-steps, and the
-    ! split of the averaged df/dt (source_4D) into an absolute gain rate
-    ! Gain >= 0 and a relative loss rate LossRel <= 0 (per unit f), on the
-    ! uniform grid (4D) and at the line-shell intersections (IV)
-    real, dimension(nP, nPhiPerp, nThetaPerp, nRPerp) :: &
-         DistrOld_4D, Gain_4D, LossRel_4D
-    real, dimension(nP, nLineAll, nRPerp) :: Gain_IV, LossRel_IV
-    ! VDF interpolated to a grid cell for every mu (before the mu-average)
-    real :: DistrMu_II(0:nP+1, nMu)
+    ! Positivity-preserving coupling: grid f before the sub-steps (Steps
+    ! 5-7 split source_4D into gain and relative loss rates per unit of it)
+    real :: DistrOld_4D(nP, nPhiPerp, nThetaPerp, nRPerp)
     character(len=*), parameter:: NameSub = 'diffuseperp_distribution_c'
     !--------------------------------------------------------------------------
     if(IsFirstCall) then
@@ -436,25 +437,7 @@ contains
        DistrPerp_4D = 0.0; DPerp_4D = 0.0
 
        ! Step 1: field lines => intersection points on multiple uniform layers
-       ! here, iProc is for field lines, not for sub-slices/layers.
-       ! In fact, this step of getting the intersection points is needed ONLY
-       ! the 1st time, since MHData would be changed every coupling interval.
-       call reset_intersect_surf(nRPerp)
-       do iRPerp = 1, nRPerp
-          call intersect_surf(RPerp_C(iRPerp)*Si2Io_V(UnitX_), &
-               0, iRPerp, IsIncludeDPerpIn=.true.)
-       end do
-       if(nProc > 1) then
-          do iPE = 0, nProc-1
-             call MPI_BCAST(nTriMesh_I, nRPerp, &
-                  MPI_INTEGER, iPE, iComm, iError)
-          end do
-          ! Intersection points of all lines are complete only on the
-          ! root (0) of intersect_surf; interp_source_intersect needs
-          ! them on every processor
-          call MPI_BCAST(XyzOrig_DII, size(XyzOrig_DII), &
-               MPI_REAL, 0, iComm, iError)
-       end if
+       call interp_distr_intersect
 
        if(iProc == 0) then
           ! Step 2: Get DPerp at the cell center (uniform grid; ONLY 1st time)
@@ -494,6 +477,94 @@ contains
     end if
 
     ! Step 3: Triangulation skeleton => Interpolate the VDF
+    call interp_distr_uniform(DistrPerp_4D)
+
+    ! Save the grid f before the sub-steps (the same on all processors)
+    DistrOld_4D = DistrPerp_4D(1:nP,:,:,:)
+
+    ! Step 4: Solve DPerp on the spherical mesh by FVM
+    source_4D = 0.0
+    ! Pass the shells of this processor only, so that the dummy shell
+    ! range iRStart:iREnd refers to the same global shells
+    call solver_fvm_diffuse3d(DPerp_4D,                 &
+         iRPerpStart_I(iProc), iRPerpEnd_I(iProc),      &
+         IsSteadyState, dtIn_CB(1,1,1),                 &
+         DistrPerp_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)), &
+         source_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)))
+    ! Broadcast source_4D (uniform grid) to all processes
+    if(nProc > 1) then
+       do iPE = 0, nProc-1
+          call MPI_BCAST(source_4D(:,:,:,               &
+               iRPerpStart_I(iPE):iRPerpEnd_I(iPE)),    &
+               (iRPerpEnd_I(iPE)-iRPerpStart_I(iPE)+1)* &
+               (nP+2)*nPhiPerp*nThetaPerp, MPI_REAL, iPE, iComm, iError)
+       end do
+    end if
+    ! Check the error message from after interpolate_trmesh
+    if(iError /= 0) then
+       write(*,*) 'iProc = ', iProc, NameSub//&
+            ': interpolate_trmesh for source_4D failed, DPerp stopped'
+       RETURN
+    end if
+
+    ! Steps 5-7: Additional source term (gain and relative loss rates),
+    ! returned to the intersections and to the field-line nodes
+    call apply_source_linenode(source_4D, DistrOld_4D, dtIn_CB)
+
+  end subroutine diffuseperp_distribution_c
+  !============================================================================
+  subroutine interp_distr_intersect
+    ! Step 1: field lines => intersection points on multiple uniform layers.
+    ! Each processor does its own lines: intersect_surf finds the point
+    ! where a line crosses the sphere r = RPerp_C(iRPerp) and interpolates
+    ! f and Dperp there (linear in r between the 2 nodes around it); rank 0
+    ! gets the sum, and the points of all lines (XyzOrig_DII) are
+    ! broadcast to all processors. Uses Distribution_CB and DPerp_CB.
+
+    use SP_ModTriangulate, ONLY: reset_intersect_surf, intersect_surf, &
+         nTriMesh_I, XyzOrig_DII
+
+    ! loop variables
+    integer :: iRPerp, iPE
+    !--------------------------------------------------------------------------
+    ! here, iProc is for field lines, not for sub-slices/layers.
+    ! In fact, this step of getting the intersection points is needed ONLY
+    ! the 1st time, since MHData would be changed every coupling interval.
+    call reset_intersect_surf(nRPerp)
+    do iRPerp = 1, nRPerp
+       call intersect_surf(RPerp_C(iRPerp)*Si2Io_V(UnitX_), &
+            0, iRPerp, IsIncludeDPerpIn=.true.)
+    end do
+    if(nProc > 1) then
+       do iPE = 0, nProc-1
+          call MPI_BCAST(nTriMesh_I, nRPerp, &
+               MPI_INTEGER, iPE, iComm, iError)
+       end do
+       ! Intersection points of all lines are complete only on the
+       ! root (0) of intersect_surf; interp_source_intersect needs
+       ! them on every processor
+       call MPI_BCAST(XyzOrig_DII, size(XyzOrig_DII), &
+            MPI_REAL, 0, iComm, iError)
+    end if
+
+  end subroutine interp_distr_intersect
+  !============================================================================
+  subroutine interp_distr_uniform(DistrPerp_4D)
+    ! Step 3: Triangulation skeleton => Interpolate the VDF.
+    ! On rank 0, for each shell: triangulate the intersection points of
+    ! Step 1 (interp_distr_intersect) and interpolate f to each cell center
+    ! XyzPerp_CB from the 3 corners of its triangle, then average over mu;
+    ! broadcast the result to all processors.
+
+    use SP_ModTriangulate, ONLY: build_trmesh, interpolate_trmesh
+
+    ! mu-averaged VDF at the cell centers of the uniform grid (all shells)
+    real, intent(out) :: DistrPerp_4D(0:nP+1, nPhiPerp, nThetaPerp, nRPerp)
+    ! loop variables
+    integer :: iRPerp, iThetaPerp, iPhiPerp, iPE
+    ! VDF interpolated to a grid cell for every mu (before the mu-average)
+    real :: DistrMu_II(0:nP+1, nMu)
+    !--------------------------------------------------------------------------
     if(iProc == 0) then
        do iRPerp = 1, nRPerp
           call build_trmesh(iRPerp)
@@ -524,58 +595,7 @@ contains
        end do
     end if
 
-    ! Save the grid f before the sub-steps (the same on all processors)
-    DistrOld_4D = DistrPerp_4D(1:nP,:,:,:)
-
-    ! Step 4: Solve DPerp on the spherical mesh by FVM
-    source_4D = 0.0
-    ! Pass the shells of this processor only, so that the dummy shell
-    ! range iRStart:iREnd refers to the same global shells
-    call solver_fvm_diffuse3d(DPerp_4D,                 &
-         iRPerpStart_I(iProc), iRPerpEnd_I(iProc),      &
-         IsSteadyState, dtIn_CB(1,1,1),                 &
-         DistrPerp_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)), &
-         source_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)))
-    ! Broadcast source_4D (uniform grid) to all processes
-    if(nProc > 1) then
-       do iPE = 0, nProc-1
-          call MPI_BCAST(source_4D(:,:,:,               &
-               iRPerpStart_I(iPE):iRPerpEnd_I(iPE)),    &
-               (iRPerpEnd_I(iPE)-iRPerpStart_I(iPE)+1)* &
-               (nP+2)*nPhiPerp*nThetaPerp, MPI_REAL, iPE, iComm, iError)
-       end do
-    end if
-    ! Check the error message from after interpolate_trmesh
-    if(iError /= 0) then
-       write(*,*) 'iProc = ', iProc, NameSub//&
-            ': interpolate_trmesh for source_4D failed, DPerp stopped'
-       RETURN
-    end if
-
-    ! Step 5: Additional source term. Split df/dt from the mesh solve into
-    ! absolute gain and relative loss rates at each cell. Each processor
-    ! holds the full source_4D and DistrOld_4D, so the split is identical.
-    Gain_4D = max(source_4D(1:nP,:,:,:), 0.0)
-    where(DistrOld_4D > DistrTiny)
-       LossRel_4D = min(source_4D(1:nP,:,:,:), 0.0)/DistrOld_4D
-    elsewhere
-       LossRel_4D = 0.0
-    end where
-    ! Time-accurate: a node cannot lose more than it had, dt*LossRel >= -1
-    ! (interp_source_linenode also clips 1 + dt*LossRel at 0 on every node)
-    if(.not.IsSteadyState .and. dtIn_CB(1,1,1) > 0.0) &
-         LossRel_4D = max(LossRel_4D, -1.0/dtIn_CB(1,1,1))
-
-    ! Step 6: Return the rates from the mesh to the intersections
-    ! (pass the shells of this processor, matching the dummy shell range)
-    call interp_source_intersect(                                     &
-         Gain_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)),      &
-         LossRel_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)),   &
-         Gain_IV, LossRel_IV)
-    ! Step 7: Return the rates to the field-line nodes and apply them
-    call interp_source_linenode(Gain_IV, LossRel_IV, dtIn_CB)
-
-  end subroutine diffuseperp_distribution_c
+  end subroutine interp_distr_uniform
   !============================================================================
   subroutine solver_fvm_diffuse3d(DPerp_4D, iRStart, iREnd, &
        IsSteadyStateIn, dtIn, DistrPerp_4D, source_4D)
@@ -910,6 +930,49 @@ contains
     end subroutine calc_fvm_netflux
     !==========================================================================
   end subroutine solver_fvm_diffuse3d
+  !============================================================================
+  subroutine apply_source_linenode(source_4D, DistrOld_4D, dtIn_CB)
+    ! Steps 5-7: split the change of the mu-averaged f on the uniform grid,
+    ! source_4D = df/dt averaged over the time step, into gain and relative
+    ! loss rates (Step 5), return them to the intersections (Step 6) and to
+    ! the field-line nodes and apply them there (Step 7). source_4D and
+    ! DistrOld_4D (the grid f before the change) cover all shells and are
+    ! the same on all processors.
+
+    real, intent(in) :: source_4D(0:nP+1, nPhiPerp, nThetaPerp, nRPerp)
+    real, intent(in) :: DistrOld_4D(nP, nPhiPerp, nThetaPerp, nRPerp)
+    real, intent(in) :: dtIn_CB(nP, nVertexMax, nLine)
+    ! Positivity-preserving coupling: the split of the averaged df/dt
+    ! (source_4D) into an absolute gain rate Gain >= 0 and a relative loss
+    ! rate LossRel <= 0 (per unit f), on the uniform grid (4D) and at the
+    ! line-shell intersections (IV)
+    real, dimension(nP, nPhiPerp, nThetaPerp, nRPerp) :: Gain_4D, LossRel_4D
+    real, dimension(nP, nLineAll, nRPerp) :: Gain_IV, LossRel_IV
+    !--------------------------------------------------------------------------
+    ! Step 5: Additional source term. Split df/dt from the mesh solve into
+    ! absolute gain and relative loss rates at each cell. Each processor
+    ! holds the full source_4D and DistrOld_4D, so the split is identical.
+    Gain_4D = max(source_4D(1:nP,:,:,:), 0.0)
+    where(DistrOld_4D > DistrTiny)
+       LossRel_4D = min(source_4D(1:nP,:,:,:), 0.0)/DistrOld_4D
+    elsewhere
+       LossRel_4D = 0.0
+    end where
+    ! Time-accurate: a node cannot lose more than it had, dt*LossRel >= -1
+    ! (interp_source_linenode also clips 1 + dt*LossRel at 0 on every node)
+    if(.not.IsSteadyState .and. dtIn_CB(1,1,1) > 0.0) &
+         LossRel_4D = max(LossRel_4D, -1.0/dtIn_CB(1,1,1))
+
+    ! Step 6: Return the rates from the mesh to the intersections
+    ! (pass the shells of this processor, matching the dummy shell range)
+    call interp_source_intersect(                                     &
+         Gain_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)),      &
+         LossRel_4D(:,:,:,iRPerpStart_I(iProc):iRPerpEnd_I(iProc)),   &
+         Gain_IV, LossRel_IV)
+    ! Step 7: Return the rates to the field-line nodes and apply them
+    call interp_source_linenode(Gain_IV, LossRel_IV, dtIn_CB)
+
+  end subroutine apply_source_linenode
   !============================================================================
   subroutine interp_source_intersect(Gain_4D, LossRel_4D, Gain_IV, LossRel_IV)
     ! Interpolate the gain and relative loss rates from the uniform grid to
