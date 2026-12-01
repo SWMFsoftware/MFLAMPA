@@ -16,15 +16,28 @@
 !                   test_R2Sphere3d  (Dperp = k*r**2, Exp mesh)
 !                   test_Line2Sphere3d (field lines coupled with the
 !                   Dperp mesh: Dpara along the lines, Dperp on the mesh)
+!   ModTestDrift    gradient-curvature drift on the r-theta-phi mesh:
+!                   test_DriftRotation3d (shells rotate in phi, blob
+!                   through the periodic seam, three particles)
+!                   test_DriftUniform3d  (constant tilted curl(B/B^2):
+!                   face integrals and their divergence)
+!                   test_DriftRadial3d   (radial drift: steady state and
+!                   inflow boundaries)
+!                   test_DriftLine3d     (the rotation with f on radial
+!                   field lines, coupled with the uniform grid)
 !   ModTestFocused  focused transport along the field lines (later)
-! Each test is one subroutine that contains its own helper routines.
+! Each test is one subroutine that contains its own helper routines (the
+! tests of ModTestDrift also share four routines of the module).
 ! Usage: ./test_transport.exe [NameTest]; without NameTest all tests run.
 ! NameTest is not case sensitive: the name of one test without test_
-! (e.g. R2Sphere3d), or dperp for all tests of ModTestDperp.
+! (e.g. R2Sphere3d or DriftRotation3d; the drift tests also without 3d,
+! e.g. DriftRotation), dperp for all tests of ModTestDperp, or drift for
+! all tests of ModTestDrift.
 ! The program runs on 1 or more MPI processors, e.g.
 !   mpirun -np 4 ./test_transport.exe dperp
 ! and the results do not depend on the number of processors.
-! Each test prints its error norms and writes test_<name>*.out files.
+! Each test prints its error norms; the Dperp tests also write
+! test_<name>*.out files, and the drift tests print PASS or FAIL.
 !==============================================================================
 module ModTestDperp
 
@@ -1806,10 +1819,1765 @@ contains
   !============================================================================
 end module ModTestDperp
 !==============================================================================
+module ModTestDrift
+
+  ! Tests of the gradient-curvature drift on the r-theta-phi mesh
+  ! (SP_ModDrift in src/ModDrift.f90) against analytic solutions. For an
+  ! isotropic f at the momentum p, the drift velocity is
+  !   v_d = (p*v/(3*q))*curl(B/|B|**2).
+  ! Each test sets B = a/|a|**2 with a simple field a without a null, so
+  ! that B/|B|**2 = a and v_d = (p*v/(3*q))*curl(a):
+  ! - test_DriftRotation3d: a = (cos(theta) e_r + e_z)/B0, curl(a) =
+  !   sin(theta)/(B0*r) e_phi: each shell rotates rigidly about the z
+  !   axis, and a blob of f moves in phi through the periodic seam (time
+  !   accurate, for three particles), once with the default limited update
+  !   and once with the opt-in parabolic update in phi
+  ! - test_DriftUniform3d: a = (Dir x xyz/(2*RMin) + Dir)/B0 with a unit
+  !   vector Dir tilted from the z axis: curl(a) = Dir/(B0*RMin) is
+  !   constant, and the face integrals of build_drift_mesh are compared
+  !   with the exact flux of curl(a) through each face
+  ! - test_DriftRadial3d: a = (RMin*sin(theta)/r e_phi + e_z)/B0, curl(a)
+  !   = 2*RMin*cos(theta)/(B0*r**2) e_r is radial and divergence free: at
+  !   the steady state f is constant along each radial line and equals the
+  !   f given at the inflow boundary (LowerBc_II or UpperBc_II)
+  ! - test_DriftLine3d: the rotation of test_DriftRotation3d with f on
+  !   radial field lines: in each step f goes from the lines to the
+  !   uniform grid of SP_ModPerpDiffusion (Steps 1 and 3 of its
+  !   diffuseperp_distribution), drifts there (iterate_drift), and the
+  !   change returns to the line nodes (its Steps 5-7)
+  ! The tests call build_drift_mesh and iterate_drift of SP_ModDrift; they
+  ! do not have a copy of them. They share two helpers: set_drift_mesh
+  ! (B at the edge midpoints, Step 1 of SP_ModDrift) and get_particle (p,
+  ! v and p*v/(3*q)); the first and the last test also share the field
+  ! b_rotation and the blob exact_rotation. SP_ModDrift has no MPI: every
+  ! processor runs the same tests and processor 0 prints the results, so
+  ! they do not depend on nProc. test_DriftLine3d splits the lines
+  ! between the processors as a run does; its results do not depend on
+  ! nProc either.
+
+  use ModConst, ONLY: rSun, cLightSpeed, cElectronCharge, cProtonMass, &
+       cElectronMass, cMeV
+  use ModNumConst, ONLY: cPi, cTwoPi, cDegToRad
+  use ModCoordTransform, ONLY: sph_to_xyz, cross_product
+  use SP_ModProc, ONLY: iProc
+  use SP_ModDrift, ONLY: DriftMesh, build_drift_mesh, iterate_drift
+
+  implicit none
+
+  private ! except
+
+  public:: test_DriftRotation3d ! rigid rotation in phi, blob through seam
+  public:: test_DriftUniform3d  ! constant tilted curl(a), face integrals
+  public:: test_DriftRadial3d   ! radial drift, steady state, inflow f
+  public:: test_DriftLine3d     ! rotation with f on lines, line <-> grid
+
+  ! Mesh of all tests: RMin <= r <= RMax [Rs] (rSun converts to m), the
+  ! whole sphere in theta and one turn in phi. B0 [T] is the scale of B:
+  ! |a| >= 1/B0 in all tests, so |B| <= B0.
+  real, parameter:: RMin = 2.0, RMax = 4.0, B0 = 1e-5
+  ! Blob of f of test_DriftRotation3d and test_DriftLine3d (see
+  ! exact_rotation): colatitude and longitude of its center, width [deg]
+  real, parameter:: ThetaBlob = 60.0, PhiBlob = 290.0, WidthBlob = 45.0
+
+contains
+  !============================================================================
+  subroutine test_DriftRotation3d
+
+    ! Runs the rotation test twice: with the default limited (TVD) update
+    ! of iterate_drift, then with its opt-in parabolic update in phi
+    ! (UseParabolicPhi = .true.); see test_rotation_scheme
+    !--------------------------------------------------------------------------
+    call test_rotation_scheme(UseParabolicPhi=.false.)
+    call test_rotation_scheme(UseParabolicPhi=.true.)
+
+  end subroutine test_DriftRotation3d
+  !============================================================================
+  subroutine test_rotation_scheme(UseParabolicPhi)
+
+    ! Time-accurate test of iterate_drift: each shell rotates rigidly in
+    ! phi, and a smooth blob of f moves through the periodic seam.
+    !
+    ! Field: a = B/|B|**2 = (cos(theta) e_r + e_z)/B0, so |a| >= 1/B0 and
+    ! B0/2 <= |B| <= B0. Since e_z is constant and curl(g(theta) e_r) =
+    ! -(dg/dtheta)/r e_phi,
+    !   curl(a) = sin(theta)/(B0*r) e_phi,
+    ! and v_d = (p*v/(3*q))*curl(a) rotates each shell about the z axis
+    ! with the angular velocity
+    !   Omega(r) = (p*v/(3*q))/(B0*r**2)
+    ! at all colatitudes. v_d is divergence free and has no r and theta
+    ! components, so f is shifted in phi:
+    !   f(r,theta,phi,t) = f0(theta, phi - Omega(r)*t).
+    ! build_drift_mesh gives the exact flux of curl(a) through the phi
+    ! faces, dR*(cos(theta_j) - cos(theta_j+1))/B0, and zero through the r
+    ! and theta faces (up to round-off). The original reference uses
+    ! Omega(r) at the shell center. Dividing the exact face flux by the
+    ! shell-cell volume gives a second reference with the shell rate
+    !   OmegaShell = (p*v/(3*q))/(B0*(rCenter**2 + dR**2/12)).
+    ! This separates the limited transport and time-stepping error from
+    ! the effect of using the shell rate instead of the pointwise rate.
+    !
+    ! Setup: meshes of nR x nTheta x nPhi uniform cells, 2 x 12 x 24
+    ! refined twice by 2 in all directions, with the seam at phi = 0. f at
+    ! t = 0 is f0 at the cell centers: the smooth positive blob
+    !   f0 = exp(-2*(1 - cos(gamma))/w**2)   (about exp(-(gamma/w)**2)),
+    ! where gamma is the angle from the center of the blob (ThetaBlob,
+    ! PhiBlob), the same in all shells, and w = WidthBlob. Three particles,
+    ! with p*v/(3*q) over 3 orders of magnitude: protons of 1 MeV (v << c,
+    ! p*v is about 2*Ek), protons of 1 GeV (v = 0.88*c) and electrons of
+    ! 10 MeV (v ~ c, p*v is about Ek, and q < 0: the shells rotate the
+    ! other way). Each run ends at the time t with |Omega(RMin)|*t = 2*pi:
+    ! one turn at RMin and a quarter turn at RMax. The blob is next to the
+    ! seam (f there is 20% of the peak), so f moves through the seam in all
+    ! shells. iterate_drift limits each step to CFL = Cfl in the inner
+    ! cells, and the last step ends at t. In units of t the steps are the
+    ! same for all particles, so the errors of the two protons agree up to
+    ! round-off: iterate_drift scales v_d with p*v/(3*q), as the exact
+    ! solution does.
+    !
+    ! Expected orders of convergence: the limited (TVD) scheme of Step 6 is
+    ! second order where f is smooth and monotone, but it clips the smooth
+    ! peak of f over a few cells, where it is first order. So the max
+    ! error converges at first order, the L2 error at order 1.5 and the L1
+    ! error at second order; the tolerances are below these orders.
+    !
+    ! With UseParabolicPhi = .true. the test explicitly opts in to the
+    ! conservative parabolic update of iterate_drift for smooth, uniform
+    ! longitude rings (try_advance_phi_rings in SP_ModDrift: f moves in phi
+    ! only, as here). It is positive but not strictly TVD, and it does not
+    ! clip the peak: on these meshes the L1 and L2 errors converge at
+    ! second order and the max error at about order 1.6, so this run has
+    ! higher tolerances. Both runs use the original analytic center values
+    ! and norms. These compare the volume-averaged shell rate with the
+    ! pointwise rotation rate, so the remaining phase error is not a pure
+    ! test of the longitude reconstruction (see the diagnostics).
+    !
+    ! Outputs (on processor 0): a banner, the setup and, for each particle
+    ! (Ek in the name), p*v/(3*q) and t; a table of checks with one row per
+    ! particle and mesh: the number of steps, the relative change of
+    ! sum(f*V) from t = 0 to t (round-off: no flux through the r and theta
+    ! faces) and min f over all steps (>= 0); a table of the relative max,
+    ! L1 and L2 errors of f at t (as in test_UniSphere3d, weighted by the
+    ! cell volumes) and the order of convergence from coarse to fine; PASS
+    ! or FAIL with the original tolerances. The same three norms are
+    ! also printed for numerical vs shell-rate and shell-rate vs exact
+    ! center-rate references; neither comparison enters PASS or FAIL.
+    ! The opt-in run prints its own banner instead of the setup, then the
+    ! same tables, tolerances, PASS or FAIL and diagnostics.
+
+    ! True: iterate_drift uses its opt-in parabolic update in phi; false:
+    ! its default limited (TVD) update
+    logical, intent(in):: UseParabolicPhi
+
+    ! Meshes: nR x nTheta x nPhi uniform cells, refined by 2 in all
+    ! directions
+    integer, parameter:: nGrid = 3, nCellCoarse_D(3) = [2, 12, 24]
+    ! CFL number of the time steps (iterate_drift reduces Dt to it)
+    real, parameter:: Cfl = 0.8
+    ! Particles: names, kinetic energies [MeV], rest masses [kg] and
+    ! charges [C]
+    integer, parameter:: nParticle = 3
+    character(len=15), parameter:: NameParticle_I(nParticle) = &
+         ['proton 1 MeV   ', 'proton 1 GeV   ', 'electron 10 MeV']
+    real, parameter:: EnergyMeV_I(nParticle) = [1.0, 1000.0, 10.0]
+    real, parameter:: Mass_I(nParticle) = &
+         [cProtonMass, cProtonMass, cElectronMass]
+    real, parameter:: Charge_I(nParticle) = &
+         [cElectronCharge, cElectronCharge, -cElectronCharge]
+    ! Tolerances: |relative change of sum(f*V)| and the smallest orders of
+    ! convergence (coarse to fine) of the max, L1 and L2 errors, with the
+    ! default and with the parabolic update
+    real, parameter:: TolSum = 1e-12, OrderMinTvd_V(3) = [0.7, 1.3, 1.2], &
+         OrderMinParabolic_V(3) = [1.45, 1.80, 1.80]
+
+    ! Momentum [kg*m/s], speed [m/s], p*v/(3*q) [V] and final time [s] of
+    ! each particle
+    real:: Momentum_I(nParticle), Speed_I(nParticle), &
+         FluxScale_I(nParticle), tFinal_I(nParticle)
+    ! For each particle and mesh: relative max, L1 and L2 errors, relative
+    ! change of sum(f*V), min f and the number of steps
+    real:: Error_VII(3,nParticle,nGrid), SumChange_II(nParticle,nGrid), &
+         DistrMin_II(nParticle,nGrid)
+    ! Diagnostic norms for angular transport and the shell-rate difference
+    real:: AngularError_VII(3,nParticle,nGrid), PhaseError_VII(3,nParticle,nGrid)
+    integer:: nStep_II(nParticle,nGrid)
+    ! Orders of convergence of the three errors (coarse to fine)
+    real:: Order_VI(3,nParticle)
+    logical:: IsPass
+    integer:: iGrid, iParticle
+    ! Title of the banner
+    character(len=*), parameter:: NameTitle = 'test_DriftRotation3d: '// &
+         'rigid rotation of the shells, blob through the seam'
+    character(len=*), parameter:: NameSub = 'test_DriftRotation3d'
+    ! Title of the banner and name of the opt-in run
+    character(len=*), parameter:: NameTitleParabolic = &
+         'test_DriftRotation3d: the same with the opt-in '// &
+         'parabolic update in phi'
+    character(len=*), parameter:: NameSubParabolic = &
+         'test_DriftRotation3d (parabolic phi)'
+    ! Smallest orders of convergence and name of this run
+    real:: OrderMin_V(3)
+    character(len=:), allocatable:: NameRun
+    !--------------------------------------------------------------------------
+    ! Tolerances and name of this run
+    if(UseParabolicPhi)then
+       OrderMin_V = OrderMinParabolic_V
+       NameRun = NameSubParabolic
+    else
+       OrderMin_V = OrderMinTvd_V
+       NameRun = NameSub
+    end if
+
+    ! The particles and the time of one turn at r = RMin
+    do iParticle = 1, nParticle
+       call get_particle(EnergyMeV_I(iParticle), Mass_I(iParticle), &
+            Charge_I(iParticle), Momentum_I(iParticle), Speed_I(iParticle), &
+            FluxScale_I(iParticle))
+       tFinal_I(iParticle) = &
+            cTwoPi*B0*(RMin*rSun)**2/abs(FluxScale_I(iParticle))
+    end do
+
+    ! Banner, the setup and the particles; the opt-in run refers to them
+    if(iProc == 0 .and. UseParabolicPhi)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitleParabolic, &
+            repeat('-', len(NameTitleParabolic))
+       write(*,'(a)') ' setup and particles as above; iterate_drift has '// &
+            'UseParabolicPhi = .true.'
+    else if(iProc == 0)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+       write(*,'(a,es8.1,2(a,f3.1),a)') &
+            ' B/|B|**2 = (cos(theta) e_r + e_z)/B0, B0 =', B0, &
+            ' T, r = ', RMin, ' to ', RMax, ' Rs'
+       write(*,'(a)') ' v_d = Omega*r*sin(theta) e_phi, '// &
+            'Omega = (p*v/(3*q))/(B0*r**2)'
+       write(*,'(a,f0.1,a)') ' f(t=0) = exp(-2*(1 - cos(gamma))/w**2), '// &
+            'w = ', WidthBlob, ' deg, gamma = angle from'
+       write(*,'(2(a,f0.1),a)') ' the center of the blob at theta = ', &
+            ThetaBlob, ', phi = ', PhiBlob, ' deg'
+       write(*,'(a,f4.2)') ' each run to |Omega(RMin)|*t = 2*pi '// &
+            '(one turn at RMin), CFL = ', Cfl
+       write(*,'(a)') ' particle       p*v/(3*q)[V]        t[s]'
+       do iParticle = 1, nParticle
+          write(*,'(1x,a,2es12.4)') NameParticle_I(iParticle), &
+               FluxScale_I(iParticle), tFinal_I(iParticle)
+       end do
+    end if
+
+    do iGrid = 1, nGrid
+       call run_DriftRotation3d(2**(iGrid-1)*nCellCoarse_D, &
+            Error_VII(:,:,iGrid), SumChange_II(:,iGrid), &
+            DistrMin_II(:,iGrid), nStep_II(:,iGrid), &
+            AngularError_VII(:,:,iGrid), PhaseError_VII(:,:,iGrid))
+    end do
+    Order_VI = log(Error_VII(:,:,1)/Error_VII(:,:,nGrid)) &
+         /log(real(2**(nGrid-1)))
+    IsPass = all(abs(SumChange_II) <= TolSum) .and. all(DistrMin_II >= 0.0)
+    do iParticle = 1, nParticle
+       IsPass = IsPass .and. all(Order_VI(:,iParticle) >= OrderMin_V)
+    end do
+
+    if(iProc /= 0) RETURN
+    write(*,'(a)') ' particle         nR nTheta  nPhi nStep dsum(fV)/sum'// &
+         '      min f'
+    do iParticle = 1, nParticle
+       do iGrid = 1, nGrid
+          write(*,'(1x,a,i4,i7,i6,i6,es13.3,es11.3)') &
+               NameParticle_I(iParticle), 2**(iGrid-1)*nCellCoarse_D, &
+               nStep_II(iParticle,iGrid), SumChange_II(iParticle,iGrid), &
+               DistrMin_II(iParticle,iGrid)
+       end do
+    end do
+    write(*,'(a)') NameRun//': relative errors of f at t'
+    write(*,'(a)') ' particle         nR nTheta  nPhi   max error'// &
+         '    L1 error    L2 error'
+    do iParticle = 1, nParticle
+       do iGrid = 1, nGrid
+          write(*,'(1x,a,i4,i7,i6,3es12.4)') NameParticle_I(iParticle), &
+               2**(iGrid-1)*nCellCoarse_D, Error_VII(:,iParticle,iGrid)
+       end do
+       write(*,'(a,3f12.2)') ' order coarse to fine'//repeat(' ', 12), &
+            Order_VI(:,iParticle)
+    end do
+    write(*,'(a,es8.1,a)') ' tolerances: |dsum(fV)/sum| <=', TolSum, &
+         ', min f >= 0,'
+    write(*,'(a,3f5.2)') ' orders of the max, L1 and L2 errors >=', &
+         OrderMin_V
+    if(IsPass)then
+       write(*,'(a)') NameRun//': PASS'
+    else
+       write(*,'(a)') NameRun//': FAIL'
+    end if
+
+    write(*,'(a)') NameRun//': diagnostics (not used for PASS/FAIL)'
+    write(*,'(a)') ' angular transport: numerical vs shell-rate reference'
+    call write_rotation_errors(AngularError_VII)
+    write(*,'(a)') ' shell rate: shell-rate vs exact center-rate reference'
+    call write_rotation_errors(PhaseError_VII)
+
+  contains
+    !==========================================================================
+    subroutine write_rotation_errors(Error_VII)
+
+      ! Same relative norms and grid columns as in the original table.
+      real, intent(in):: Error_VII(3,nParticle,nGrid)
+      integer:: lParticle, lGrid
+      !------------------------------------------------------------------------
+      write(*,'(a)') ' particle         nR nTheta  nPhi   max error'// &
+           '    L1 error    L2 error'
+      do lParticle = 1, nParticle
+         do lGrid = 1, nGrid
+            write(*,'(1x,a,i4,i7,i6,3es12.4)') NameParticle_I(lParticle), &
+                 2**(lGrid-1)*nCellCoarse_D, Error_VII(:,lParticle,lGrid)
+         end do
+      end do
+
+    end subroutine write_rotation_errors
+    !==========================================================================
+    subroutine run_DriftRotation3d(nCell_D, Error_VI, SumChange_I, &
+         DistrMin_I, nStep_I, AngularError_VI, PhaseError_VI)
+
+      ! One mesh of nCell_D = (nR, nTheta, nPhi) uniform cells: build the
+      ! drift mesh, then for each particle set f at t = 0, make the steps
+      ! to its final time and compare with the exact f at the cell centers
+
+      integer, intent(in):: nCell_D(3)
+      ! For each particle: relative max, L1 and L2 errors, relative change
+      ! of sum(f*V), min f over all steps and the number of steps
+      real,    intent(out):: Error_VI(3,nParticle), SumChange_I(nParticle), &
+           DistrMin_I(nParticle)
+      integer, intent(out):: nStep_I(nParticle)
+      real, intent(out):: AngularError_VI(3,nParticle), PhaseError_VI(3,nParticle)
+
+      type(DriftMesh):: Mesh
+      integer:: nR, nTheta, nPhi, i, j, k, iParticle
+      ! Faces (r in m, angles in rad) and cell centers
+      real, allocatable:: RFace_I(:), ThetaFace_I(:), PhiFace_I(:), &
+           RCell_I(:), ThetaCell_I(:), PhiCell_I(:)
+      ! f and its change in one step
+      real, allocatable:: Distr_C(:,:,:), Delta_C(:,:,:)
+      ! Time, time step and the time left to the final time [s]
+      real:: Time, Dt, DtLeft
+      ! Angle [rad] of the rotation of a shell at the final time, exact f,
+      ! numerical f and volume of a cell
+      real:: Angle, Exact, Distr, Volume
+      ! Shell width, rotation angle and reference f at the shell rate
+      real:: DrShell, AngleShell, ExactShell
+      ! sum(f*V) at t = 0; sums of |f - fExact|*V, fExact*V,
+      ! (f - fExact)**2*V and fExact**2*V; max |f - fExact| and max fExact
+      real:: SumStart, Sum_V(4), Max_I(2)
+      ! Same sums and maxima for the two diagnostic comparisons. The
+      ! shell-rate error uses the original reference norms as denominators.
+      real:: SumAngular_V(4), MaxAngular_I(2), SumPhase_V(2), MaxPhase
+      !------------------------------------------------------------------------
+      nR = nCell_D(1); nTheta = nCell_D(2); nPhi = nCell_D(3)
+      allocate(RFace_I(nR+1), ThetaFace_I(nTheta+1), PhiFace_I(nPhi+1), &
+           RCell_I(nR), ThetaCell_I(nTheta), PhiCell_I(nPhi), &
+           Distr_C(nPhi,nTheta,nR), Delta_C(nPhi,nTheta,nR))
+      ! Uniform faces: r from RMin to RMax, theta from 0 to pi and phi from
+      ! 0 to 2*pi (the seam at phi = 0)
+      do k = 1, nR+1
+         RFace_I(k) = (RMin + (RMax - RMin)*(k - 1)/nR)*rSun
+      end do
+      do j = 1, nTheta
+         ThetaFace_I(j) = cPi*(j - 1)/nTheta
+      end do
+      ThetaFace_I(nTheta+1) = cPi
+      do i = 1, nPhi
+         PhiFace_I(i) = cTwoPi*(i - 1)/nPhi
+      end do
+      PhiFace_I(nPhi+1) = cTwoPi
+      RCell_I = 0.5*(RFace_I(1:nR) + RFace_I(2:nR+1))
+      ThetaCell_I = 0.5*(ThetaFace_I(1:nTheta) + ThetaFace_I(2:nTheta+1))
+      PhiCell_I = 0.5*(PhiFace_I(1:nPhi) + PhiFace_I(2:nPhi+1))
+
+      ! B at the edge midpoints, edge circulations, face integrals and cell
+      ! volumes (Steps 1-3 of SP_ModDrift)
+      call set_drift_mesh(RFace_I, ThetaFace_I, PhiFace_I, b_rotation, Mesh)
+
+      do iParticle = 1, nParticle
+         ! f at t = 0 at the cell centers
+         do k = 1, nR; do j = 1, nTheta; do i = 1, nPhi
+            Distr_C(i,j,k) = exact_rotation(ThetaCell_I(j), PhiCell_I(i), &
+                 0.0)
+         end do; end do; end do
+         SumStart = sum(Distr_C*Mesh%Volume_C)
+         DistrMin_I(iParticle) = minval(Distr_C)
+
+         ! Steps to the final time: iterate_drift reduces Dt to the CFL
+         ! limit, the last step ends at the final time
+         Time = 0.0
+         nStep_I(iParticle) = 0
+         do
+            DtLeft = tFinal_I(iParticle) - Time
+            Dt = DtLeft
+            call iterate_drift(Mesh, Momentum_I(iParticle), &
+                 Speed_I(iParticle), Charge_I(iParticle), Cfl, Dt, Distr_C, &
+                 Delta_C, UseParabolicPhi=UseParabolicPhi)
+            Distr_C = Distr_C + Delta_C
+            nStep_I(iParticle) = nStep_I(iParticle) + 1
+            DistrMin_I(iParticle) = min(DistrMin_I(iParticle), &
+                 minval(Distr_C))
+            if(Dt >= DtLeft)then
+               Time = tFinal_I(iParticle)
+               EXIT
+            end if
+            Time = Time + Dt
+            ! iterate_drift stops for f < 0: end the run (the test fails)
+            if(DistrMin_I(iParticle) < 0.0) EXIT
+         end do
+
+         ! Compare with the exact f at the cell centers: f0 shifted by the
+         ! rotation angle Omega(r)*t of the shell
+         Sum_V = 0.0
+         Max_I = 0.0
+         SumAngular_V = 0.0
+         MaxAngular_I = 0.0
+         SumPhase_V = 0.0
+         MaxPhase = 0.0
+         do k = 1, nR
+            Angle = FluxScale_I(iParticle)*Time/(B0*RCell_I(k)**2)
+            DrShell = RFace_I(k+1) - RFace_I(k)
+            AngleShell = FluxScale_I(iParticle)*Time &
+                 /(B0*(RCell_I(k)**2 + DrShell**2/12))
+            do j = 1, nTheta; do i = 1, nPhi
+               Exact  = exact_rotation(ThetaCell_I(j), PhiCell_I(i), Angle)
+               Distr  = Distr_C(i,j,k)
+               Volume = Mesh%Volume_C(i,j,k)
+               Sum_V = Sum_V + Volume*[abs(Distr - Exact), Exact, &
+                    (Distr - Exact)**2, Exact**2]
+               Max_I(1) = max(Max_I(1), abs(Distr - Exact))
+               Max_I(2) = max(Max_I(2), Exact)
+
+               ExactShell = exact_rotation(ThetaCell_I(j), PhiCell_I(i), &
+                    AngleShell)
+               SumAngular_V = SumAngular_V + Volume* &
+                    [abs(Distr - ExactShell), ExactShell, &
+                     (Distr - ExactShell)**2, ExactShell**2]
+               MaxAngular_I(1) = max(MaxAngular_I(1), abs(Distr - ExactShell))
+               MaxAngular_I(2) = max(MaxAngular_I(2), ExactShell)
+               SumPhase_V = SumPhase_V + Volume* &
+                    [abs(ExactShell - Exact), (ExactShell - Exact)**2]
+               MaxPhase = max(MaxPhase, abs(ExactShell - Exact))
+            end do; end do
+         end do
+         ! Relative errors as in test_UniSphere3d and the relative change of
+         ! the number of particles sum(f*V)
+         Error_VI(:,iParticle) = [Max_I(1)/Max_I(2), Sum_V(1)/Sum_V(2), &
+              sqrt(Sum_V(3)/Sum_V(4))]
+         AngularError_VI(:,iParticle) = [MaxAngular_I(1)/MaxAngular_I(2), &
+              SumAngular_V(1)/SumAngular_V(2), &
+              sqrt(SumAngular_V(3)/SumAngular_V(4))]
+         PhaseError_VI(:,iParticle) = [MaxPhase/Max_I(2), &
+              SumPhase_V(1)/Sum_V(2), sqrt(SumPhase_V(2)/Sum_V(4))]
+         SumChange_I(iParticle) = &
+              (sum(Distr_C*Mesh%Volume_C) - SumStart)/SumStart
+      end do
+
+      deallocate(RFace_I, ThetaFace_I, PhiFace_I, RCell_I, ThetaCell_I, &
+           PhiCell_I, Distr_C, Delta_C)
+
+    end subroutine run_DriftRotation3d
+    !==========================================================================
+  end subroutine test_rotation_scheme
+  !============================================================================
+  function b_rotation(Xyz_D) result(B_D)
+
+    ! B [T] at Xyz_D [m] of test_DriftRotation3d and test_DriftLine3d:
+    ! B = a/|a|**2 with a = (cos(theta) e_r + e_z)/B0, where
+    ! cos(theta) e_r = z*Xyz_D/r**2
+
+    real, intent(in):: Xyz_D(3)
+    real:: B_D(3)
+
+    ! a = B/|B|**2 [1/T]
+    real:: BOverB2_D(3)
+    !--------------------------------------------------------------------------
+    BOverB2_D = (Xyz_D(3)*Xyz_D/sum(Xyz_D**2) + [0.0, 0.0, 1.0])/B0
+    B_D = BOverB2_D/sum(BOverB2_D**2)
+
+  end function b_rotation
+  !============================================================================
+  real function exact_rotation(Theta, Phi, Angle)
+
+    ! Exact f of test_DriftRotation3d and test_DriftLine3d at the
+    ! colatitude Theta and longitude Phi [rad] in a shell that has turned
+    ! by Angle [rad]: f0(Theta, Phi - Angle), the blob of the module header
+
+    real, intent(in):: Theta, Phi, Angle
+
+    ! cos of the angle between the point and the center of the blob
+    real:: CosGamma
+    !--------------------------------------------------------------------------
+    CosGamma = cos(Theta)*cos(ThetaBlob*cDegToRad) &
+         + sin(Theta)*sin(ThetaBlob*cDegToRad) &
+         *cos(Phi - Angle - PhiBlob*cDegToRad)
+    exact_rotation = exp(-2*(1 - CosGamma)/(WidthBlob*cDegToRad)**2)
+
+  end function exact_rotation
+  !============================================================================
+  subroutine test_DriftUniform3d
+
+    ! Test of the face integrals of build_drift_mesh (Steps 2-3 of
+    ! SP_ModDrift) with a constant curl(B/|B|**2) tilted from the z axis.
+    !
+    ! Field: a = B/|B|**2 = (Dir x xyz/(2*RMin) + Dir)/B0, where Dir is the
+    ! unit vector at TiltDir from the z axis and at the longitude PhiDir.
+    ! The two terms are orthogonal, so |a| >= 1/B0 (no null), and
+    ! curl(Dir x xyz) = 2*Dir, so curl(a) = Dir/(B0*RMin) is constant. The
+    ! exact integral of curl(a) over a face of a cell is curl(a).S, where S
+    ! is the area vector of the curved face of the spherical cell (r0, r1,
+    ! t0, t1, p0 and p1 are the faces of the cell in r, theta and phi):
+    !   phi face p0:   S = (r1**2 - r0**2)/2*(t1 - t0)*e_phi(p0)
+    !   theta face t0: S = (r1**2 - r0**2)/2*sin(t0)
+    !                      *(cos(t0)*(sin(p1) - sin(p0)),
+    !                        cos(t0)*(cos(p0) - cos(p1)), -sin(t0)*(p1 - p0))
+    !   r face r0:     S = r0**2*(I2*(sin(p1) - sin(p0)),
+    !                        I2*(cos(p0) - cos(p1)),
+    !                        (sin(t1)**2 - sin(t0)**2)/2*(p1 - p0)),
+    !                  I2 = (t1 - t0)/2 - (sin(2*t1) - sin(2*t0))/4,
+    ! and the sum of curl(a).S over the faces of a cell is zero.
+    ! build_drift_mesh sums the circulations of a along the 4 edges of each
+    ! face, with the chords for the curved edges and a at the middle of the
+    ! edges (Stokes), which is second order accurate. Its discrete
+    ! divergence (the sum over the faces of a cell, outward) is zero up to
+    ! round-off, since each edge is in two faces of the cell with opposite
+    ! signs. Volume_C is the exact volume of the spherical cell.
+    !
+    ! Setup: smooth nonuniform meshes of nR x nTheta x nPhi cells, 4 x 8 x
+    ! 16 refined twice by 2 in all directions: the faces are at
+    ! r = RMin + (RMax - RMin)*(u + 0.25*u*(1 - u)),
+    ! theta = pi*u + 0.15*sin(2*pi*u) and phi = PhiFirst + 2*pi*u +
+    ! 0.2*sin(2*pi*u), with u = 0 to 1 in equal steps (the seam at
+    ! PhiFirst).
+    !
+    ! Outputs (on processor 0): a banner, the setup, a table with one row
+    ! per mesh: the max error of the integrals over the phi, theta and r
+    ! faces, each relative to the max |curl(a).S| of the faces of that
+    ! kind, the max over the cells of |sum of the 6 face integrals| over
+    ! the sum of their absolute values, and max |Volume_C/V - 1| with the
+    ! exact volume V = (r1**3 - r0**3)/3*(cos(t0) - cos(t1))*(p1 - p0)
+    ! (its round-off grows on the fine meshes near the poles); the order
+    ! of convergence of the three errors (coarse to fine, expected 2); PASS
+    ! or FAIL with the tolerances.
+
+    ! Meshes: nR x nTheta x nPhi cells, refined by 2 in all directions
+    integer, parameter:: nGrid = 3, nCellCoarse_D(3) = [4, 8, 16]
+    ! Direction of curl(a): angle from the z axis and longitude [deg]
+    real, parameter:: TiltDir = 35.0, PhiDir = 20.0
+    ! Longitude of the first phi face (the seam) [deg]
+    real, parameter:: PhiFirst = -21.0
+    ! Tolerances: the smallest order of convergence (coarse to fine) of
+    ! the face integrals, and the max relative divergence and volume error
+    real, parameter:: OrderMin = 1.8, TolDiv = 1e-12, TolVolume = 1e-12
+
+    ! Unit vector of curl(a)
+    real:: Dir_D(3)
+    ! For each mesh: the relative errors of the phi, theta and r face
+    ! integrals, the max relative divergence and the max volume error
+    real:: Error_VI(5,nGrid)
+    ! Orders of convergence of the three errors (coarse to fine)
+    real:: Order_V(3)
+    logical:: IsPass
+    integer:: iGrid
+    ! Title of the banner
+    character(len=*), parameter:: NameTitle = 'test_DriftUniform3d: '// &
+         'constant curl(B/|B|**2) tilted from z, face integrals'
+    character(len=*), parameter:: NameSub = 'test_DriftUniform3d'
+    !--------------------------------------------------------------------------
+    Dir_D = [sin(TiltDir*cDegToRad)*cos(PhiDir*cDegToRad), &
+         sin(TiltDir*cDegToRad)*sin(PhiDir*cDegToRad), cos(TiltDir*cDegToRad)]
+
+    ! Banner and the setup
+    if(iProc == 0)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+       write(*,'(a,es8.1,2(a,f3.1),a)') &
+            ' B/|B|**2 = (Dir x xyz/(2*RMin) + Dir)/B0, B0 =', B0, &
+            ' T, r = ', RMin, ' to ', RMax, ' Rs'
+       write(*,'(2(a,f0.1),a)') ' curl(B/|B|**2) = Dir/(B0*RMin), Dir at ', &
+            TiltDir, ' deg from z, phi = ', PhiDir, ' deg'
+       write(*,'(a,f0.1,a)') ' nonuniform faces in r, theta and phi, '// &
+            'the seam at phi = ', PhiFirst, ' deg'
+    end if
+
+    do iGrid = 1, nGrid
+       call run_DriftUniform3d(2**(iGrid-1)*nCellCoarse_D, Error_VI(:,iGrid))
+    end do
+    Order_V = log(Error_VI(1:3,1)/Error_VI(1:3,nGrid)) &
+         /log(real(2**(nGrid-1)))
+    IsPass = all(Order_V >= OrderMin) .and. all(Error_VI(4,:) <= TolDiv) &
+         .and. all(Error_VI(5,:) <= TolVolume)
+
+    if(iProc /= 0) RETURN
+    write(*,'(a)') NameSub//': max|integral - curl.S|/max|curl.S| '// &
+         'per kind of face'
+    write(*,'(a)') '   nR nTheta  nPhi   phi faces theta faces     r faces'// &
+         '  div/sum|Q| max|dV/V|'
+    do iGrid = 1, nGrid
+       write(*,'(i5,i7,i6,3es12.4,2es11.3)') 2**(iGrid-1)*nCellCoarse_D, &
+            Error_VI(:,iGrid)
+    end do
+    write(*,'(a,3f12.2)') ' p: coarse to fine', Order_V
+    write(*,'(a,f4.2,2(a,es8.1))') ' tolerances: order >= ', OrderMin, &
+         ', div/sum|Q| <=', TolDiv, ', max|dV/V| <=', TolVolume
+    if(IsPass)then
+       write(*,'(a)') NameSub//': PASS'
+    else
+       write(*,'(a)') NameSub//': FAIL'
+    end if
+
+  contains
+    !==========================================================================
+    subroutine run_DriftUniform3d(nCell_D, Error_V)
+
+      ! One mesh of nCell_D = (nR, nTheta, nPhi) cells: build the drift
+      ! mesh and compare its face integrals and volumes with the exact ones
+
+      integer, intent(in):: nCell_D(3)
+      ! Relative errors of the phi, theta and r face integrals, max
+      ! relative divergence and max relative volume error
+      real, intent(out):: Error_V(5)
+
+      type(DriftMesh):: Mesh
+      integer:: nR, nTheta, nPhi, i, j, k, iNext
+      ! Faces (r in m, angles in rad)
+      real, allocatable:: RFace_I(:), ThetaFace_I(:), PhiFace_I(:)
+      ! curl(a) [1/(T*m)], u = 0 to 1 along the faces
+      real:: Curl_D(3), u
+      ! Faces of a cell: r [m], theta and phi [rad]
+      real:: r0, r1, t0, t1, p0, p1
+      ! Exact face integral, I2 of the r faces, max errors and max exact
+      ! values for the phi, theta and r faces
+      real:: Exact, Integral2, MaxError_I(3), MaxExact_I(3)
+      ! Outward face integrals of a cell and the exact volume
+      real:: Flux_I(6), Volume
+      !------------------------------------------------------------------------
+      nR = nCell_D(1); nTheta = nCell_D(2); nPhi = nCell_D(3)
+      allocate(RFace_I(nR+1), ThetaFace_I(nTheta+1), PhiFace_I(nPhi+1))
+      ! Smooth nonuniform faces
+      do k = 1, nR+1
+         u = real(k - 1)/nR
+         RFace_I(k) = (RMin + (RMax - RMin)*(u + 0.25*u*(1 - u)))*rSun
+      end do
+      do j = 1, nTheta
+         u = real(j - 1)/nTheta
+         ThetaFace_I(j) = cPi*u + 0.15*sin(cTwoPi*u)
+      end do
+      ThetaFace_I(nTheta+1) = cPi
+      do i = 1, nPhi
+         u = real(i - 1)/nPhi
+         PhiFace_I(i) = PhiFirst*cDegToRad + cTwoPi*u + 0.2*sin(cTwoPi*u)
+      end do
+      PhiFace_I(nPhi+1) = PhiFace_I(1) + cTwoPi
+
+      ! B at the edge midpoints, edge circulations, face integrals and cell
+      ! volumes (Steps 1-3 of SP_ModDrift)
+      call set_drift_mesh(RFace_I, ThetaFace_I, PhiFace_I, b_uniform, Mesh)
+      Curl_D = Dir_D/(B0*RMin*rSun)
+
+      ! Phi faces at p0 = PhiFace_I(i)
+      MaxError_I = 0.0; MaxExact_I = 0.0
+      do k = 1, nR; do j = 1, nTheta; do i = 1, nPhi
+         r0 = RFace_I(k); r1 = RFace_I(k+1)
+         t0 = ThetaFace_I(j); t1 = ThetaFace_I(j+1)
+         p0 = PhiFace_I(i)
+         Exact = (r1**2 - r0**2)/2*(t1 - t0) &
+              *dot_product(Curl_D, [-sin(p0), cos(p0), 0.0])
+         MaxError_I(1) = max(MaxError_I(1), &
+              abs(Mesh%CurlPhi_FII(i,j,k) - Exact))
+         MaxExact_I(1) = max(MaxExact_I(1), abs(Exact))
+      end do; end do; end do
+      ! Theta faces at t0 = ThetaFace_I(j), including the poles (S = 0)
+      do k = 1, nR; do j = 1, nTheta+1; do i = 1, nPhi
+         r0 = RFace_I(k); r1 = RFace_I(k+1)
+         t0 = ThetaFace_I(j)
+         p0 = PhiFace_I(i); p1 = PhiFace_I(i+1)
+         Exact = (r1**2 - r0**2)/2*sin(t0)*dot_product(Curl_D, &
+              [cos(t0)*(sin(p1) - sin(p0)), cos(t0)*(cos(p0) - cos(p1)), &
+              -sin(t0)*(p1 - p0)])
+         MaxError_I(2) = max(MaxError_I(2), &
+              abs(Mesh%CurlTheta_IFI(i,j,k) - Exact))
+         MaxExact_I(2) = max(MaxExact_I(2), abs(Exact))
+      end do; end do; end do
+      ! R faces at r0 = RFace_I(k)
+      do k = 1, nR+1; do j = 1, nTheta; do i = 1, nPhi
+         r0 = RFace_I(k)
+         t0 = ThetaFace_I(j); t1 = ThetaFace_I(j+1)
+         p0 = PhiFace_I(i); p1 = PhiFace_I(i+1)
+         Integral2 = (t1 - t0)/2 - (sin(2*t1) - sin(2*t0))/4
+         Exact = r0**2*dot_product(Curl_D, [Integral2*(sin(p1) - sin(p0)), &
+              Integral2*(cos(p0) - cos(p1)), &
+              (sin(t1)**2 - sin(t0)**2)/2*(p1 - p0)])
+         MaxError_I(3) = max(MaxError_I(3), &
+              abs(Mesh%CurlR_IIF(i,j,k) - Exact))
+         MaxExact_I(3) = max(MaxExact_I(3), abs(Exact))
+      end do; end do; end do
+      Error_V(1:3) = MaxError_I/MaxExact_I
+
+      ! Discrete divergence and volume of each cell
+      Error_V(4:5) = 0.0
+      do k = 1, nR; do j = 1, nTheta; do i = 1, nPhi
+         iNext = modulo(i, nPhi) + 1
+         ! Outward integrals over the 6 faces of the cell
+         Flux_I = [Mesh%CurlPhi_FII(iNext,j,k), -Mesh%CurlPhi_FII(i,j,k), &
+              Mesh%CurlTheta_IFI(i,j+1,k), -Mesh%CurlTheta_IFI(i,j,k), &
+              Mesh%CurlR_IIF(i,j,k+1), -Mesh%CurlR_IIF(i,j,k)]
+         Error_V(4) = max(Error_V(4), abs(sum(Flux_I))/sum(abs(Flux_I)))
+         Volume = (RFace_I(k+1)**3 - RFace_I(k)**3)/3 &
+              *(cos(ThetaFace_I(j)) - cos(ThetaFace_I(j+1))) &
+              *(PhiFace_I(i+1) - PhiFace_I(i))
+         Error_V(5) = max(Error_V(5), abs(Mesh%Volume_C(i,j,k)/Volume - 1))
+      end do; end do; end do
+
+      deallocate(RFace_I, ThetaFace_I, PhiFace_I)
+
+    end subroutine run_DriftUniform3d
+    !==========================================================================
+    function b_uniform(Xyz_D) result(B_D)
+
+      ! B [T] at Xyz_D [m]: B = a/|a|**2 with
+      ! a = (Dir x Xyz_D/(2*RMin) + Dir)/B0
+
+      real, intent(in):: Xyz_D(3)
+      real:: B_D(3)
+
+      ! a = B/|B|**2 [1/T]
+      real:: BOverB2_D(3)
+      !------------------------------------------------------------------------
+      BOverB2_D = (cross_product(Dir_D, Xyz_D)/(2*RMin*rSun) + Dir_D)/B0
+      B_D = BOverB2_D/sum(BOverB2_D**2)
+
+    end function b_uniform
+    !==========================================================================
+  end subroutine test_DriftUniform3d
+  !============================================================================
+  subroutine test_DriftRadial3d
+
+    ! Test of the radial boundary conditions of iterate_drift (LowerBc_II
+    ! and UpperBc_II) with a radial drift, run to the steady state.
+    !
+    ! Field: a = B/|B|**2 = (RMin*sin(theta)/r e_phi + e_z)/B0, so
+    ! |a| >= 1/B0 (no null). Since curl(sin(theta)/r e_phi) =
+    ! 2*cos(theta)/r**2 e_r,
+    !   curl(a) = 2*RMin*cos(theta)/(B0*r**2) e_r,
+    ! and v_d = (p*v/(3*q))*curl(a) is radial: outward in the north and
+    ! inward in the south for q > 0, the other way for q < 0. v_d is
+    ! divergence free (r**2*v_r does not depend on r), so the steady state
+    ! of df/dt + v_d.grad(f) = 0 is constant along each radial line and
+    ! equals the f at the inflow boundary: the inner one (LowerBc_II) where
+    ! v_r > 0 and the outer one (UpperBc_II) where v_r < 0. build_drift_mesh
+    ! gives the same flux through all r faces of a radial line and zero
+    ! through the theta and phi faces (up to round-off). nTheta is even, so
+    ! the equator is a theta face and each cell is in the north or in the
+    ! south.
+    !
+    ! Setup: one mesh of nR x nTheta x nPhi uniform cells (the steady state
+    ! is exact on any mesh), f = 0 at t = 0, and the boundary f at the
+    ! cell centers (theta, phi) of the boundary cells:
+    !   inner (r = RMin): f = 1 + 0.5*sin(theta)*cos(phi),
+    !   outer (r = RMax): f = 2 + 0.5*cos(theta)*sin(2*phi).
+    ! Two particles: protons and electrons of the same energy, with
+    ! opposite v_d. Each run makes steps of the CFL limit until
+    ! max |Delta f| <= TolSteady*max f. With the same steps, f2 also starts
+    ! from 0, with the ghost f at the outflow faces changed to
+    ! DistrGhostOut. iterate_drift uses the ghost f at the inflow faces
+    ! only, so f2 = f at all steps. (At the steady state alone, a use of the
+    ! outflow ghost f by the limiter would not show.)
+    !
+    ! Outputs (on processor 0): a banner, the setup and a table with one row
+    ! per particle: p*v/(3*q) (its sign gives the direction of v_d), the
+    ! inflow boundary in the north, the number of steps to the steady
+    ! state, max |f - fInflow|/max fInflow at the steady state (fInflow is
+    ! the f at the inflow boundary of the radial line of the cell) and
+    ! max |f2 - f|/max fInflow over all steps; PASS or FAIL with the
+    ! tolerances.
+
+    ! Mesh nR x nTheta x nPhi (uniform, nTheta even)
+    integer, parameter:: nR = 4, nTheta = 8, nPhi = 12
+    ! CFL number of the time steps (iterate_drift reduces Dt to it) and a
+    ! long time [s] for the input Dt
+    real, parameter:: Cfl = 0.8, DtLong = 1e30
+    ! Particles: names, rest masses [kg] and charges [C], and the kinetic
+    ! energy [MeV]
+    integer, parameter:: nParticle = 2
+    character(len=8), parameter:: NameParticle_I(nParticle) = &
+         ['proton  ', 'electron']
+    real, parameter:: Mass_I(nParticle) = [cProtonMass, cElectronMass]
+    real, parameter:: Charge_I(nParticle) = &
+         [cElectronCharge, -cElectronCharge]
+    real, parameter:: EnergyMeV = 10.0
+    ! Steady state: max |Delta f| <= TolSteady*max f, at most nStepMax
+    ! steps
+    real, parameter:: TolSteady = 1e-16
+    integer, parameter:: nStepMax = 100000
+    ! Ghost f at the outflow faces for f2
+    real, parameter:: DistrGhostOut = 50.0
+    ! Tolerances of max |f - fInflow|/max fInflow and
+    ! max |f2 - f|/max fInflow
+    real, parameter:: TolError = 1e-12, TolGhost = 1e-14
+
+    type(DriftMesh):: Mesh
+    ! Faces (r in m, angles in rad) and the cell centers in theta and phi
+    real:: RFace_I(nR+1), ThetaFace_I(nTheta+1), PhiFace_I(nPhi+1), &
+         ThetaCell_I(nTheta), PhiCell_I(nPhi)
+    ! f at the inner and outer boundaries, at the inflow boundary of each
+    ! radial line, and the boundary f for f2
+    real, dimension(nPhi,nTheta):: DistrInner_II, DistrOuter_II, &
+         DistrInflow_II, Lower2_II, Upper2_II
+    ! Steady f, and f2 (outflow ghost f changed) after the same steps
+    real:: Distr_C(nPhi,nTheta,nR), Distr2_C(nPhi,nTheta,nR)
+    ! Momentum [kg*m/s] and speed [m/s] of the particle
+    real:: Momentum, Speed
+    ! For each particle: p*v/(3*q) [V], steps to the steady state,
+    ! max |f - fInflow|/max fInflow and max |f2 - f|/max fInflow
+    real:: FluxScale_I(nParticle)
+    integer:: nStep_I(nParticle)
+    real:: Error_I(nParticle), ErrorGhost_I(nParticle)
+    ! The inflow boundary in the north
+    character(len=5):: NameInflow_I(nParticle)
+    logical:: IsPass
+    integer:: i, j, k, iParticle
+    ! Title of the banner
+    character(len=*), parameter:: NameTitle = 'test_DriftRadial3d: '// &
+         'radial drift, steady state and inflow boundaries'
+    character(len=*), parameter:: NameSub = 'test_DriftRadial3d'
+    !--------------------------------------------------------------------------
+    ! Uniform faces: r from RMin to RMax, theta from 0 to pi and phi from 0
+    ! to 2*pi; the boundary f at the cell centers in theta and phi
+    do k = 1, nR+1
+       RFace_I(k) = (RMin + (RMax - RMin)*(k - 1)/nR)*rSun
+    end do
+    do j = 1, nTheta
+       ThetaFace_I(j) = cPi*(j - 1)/nTheta
+    end do
+    ThetaFace_I(nTheta+1) = cPi
+    do i = 1, nPhi
+       PhiFace_I(i) = cTwoPi*(i - 1)/nPhi
+    end do
+    PhiFace_I(nPhi+1) = cTwoPi
+    ThetaCell_I = 0.5*(ThetaFace_I(1:nTheta) + ThetaFace_I(2:nTheta+1))
+    PhiCell_I = 0.5*(PhiFace_I(1:nPhi) + PhiFace_I(2:nPhi+1))
+    do j = 1, nTheta; do i = 1, nPhi
+       DistrInner_II(i,j) = 1 + 0.5*sin(ThetaCell_I(j))*cos(PhiCell_I(i))
+       DistrOuter_II(i,j) = 2 + 0.5*cos(ThetaCell_I(j))*sin(2*PhiCell_I(i))
+    end do; end do
+
+    ! Banner and the setup
+    if(iProc == 0)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+       write(*,'(a,es8.1,a)') ' B/|B|**2 = (RMin*sin(theta)/r e_phi '// &
+            '+ e_z)/B0, B0 =', B0, ' T'
+       write(*,'(2(a,f0.1),a)') ' v_d = (p*v/(3*q))*2*RMin*cos(theta)/'// &
+            '(B0*r**2) e_r, r = ', RMin, ' to ', RMax, ' Rs'
+       write(*,'(3(a,i0),a,f4.2,a,f0.1,a)') ' mesh ', nR, ' x ', nTheta, &
+            ' x ', nPhi, ', CFL = ', Cfl, ', f(t=0) = 0, Ek = ', EnergyMeV, &
+            ' MeV'
+       write(*,'(a)') ' f at the inner boundary: 1 + 0.5*sin(theta)*cos(phi)'
+       write(*,'(a)') ' f at the outer boundary: 2 + 0.5*cos(theta)*sin(2*phi)'
+       write(*,'(a,es8.1,a,f0.1)') ' steady: max|Delta f| <=', &
+            TolSteady, '*max f; f2: outflow ghost f = ', DistrGhostOut
+    end if
+
+    ! B at the edge midpoints, edge circulations, face integrals and cell
+    ! volumes (Steps 1-3 of SP_ModDrift)
+    call set_drift_mesh(RFace_I, ThetaFace_I, PhiFace_I, b_radial, Mesh)
+
+    do iParticle = 1, nParticle
+       call get_particle(EnergyMeV, Mass_I(iParticle), Charge_I(iParticle), &
+            Momentum, Speed, FluxScale_I(iParticle))
+       ! Inflow boundary of each radial line: v_r has the sign of
+       ! q*cos(theta). f2 has DistrGhostOut at the outflow faces.
+       do j = 1, nTheta
+          if(Charge_I(iParticle)*cos(ThetaCell_I(j)) > 0.0)then
+             DistrInflow_II(:,j) = DistrInner_II(:,j)
+             Lower2_II(:,j) = DistrInner_II(:,j)
+             Upper2_II(:,j) = DistrGhostOut
+          else
+             DistrInflow_II(:,j) = DistrOuter_II(:,j)
+             Lower2_II(:,j) = DistrGhostOut
+             Upper2_II(:,j) = DistrOuter_II(:,j)
+          end if
+       end do
+       if(Charge_I(iParticle) > 0.0)then
+          NameInflow_I(iParticle) = 'inner'
+       else
+          NameInflow_I(iParticle) = 'outer'
+       end if
+       call run_DriftRadial3d(Distr_C, Distr2_C, nStep_I(iParticle), &
+            ErrorGhost_I(iParticle))
+       ! Compare the steady f with the inflow f of each radial line
+       Error_I(iParticle) = 0.0
+       do k = 1, nR
+          Error_I(iParticle) = max(Error_I(iParticle), &
+               maxval(abs(Distr_C(:,:,k) - DistrInflow_II)))
+       end do
+       Error_I(iParticle) = Error_I(iParticle)/maxval(DistrInflow_II)
+       ErrorGhost_I(iParticle) = &
+            ErrorGhost_I(iParticle)/maxval(DistrInflow_II)
+    end do
+    IsPass = all(Error_I <= TolError) .and. all(ErrorGhost_I <= TolGhost)
+
+    if(iProc /= 0) RETURN
+    write(*,'(a)') ' particle p*v/(3*q)[V]  inflow(north) nStep '// &
+         'max|f-fIn|/max max|f2-f|/max'
+    do iParticle = 1, nParticle
+       write(*,'(1x,a,es13.4,4x,a,6x,i6,es15.3,es14.3)') &
+            NameParticle_I(iParticle), FluxScale_I(iParticle), &
+            NameInflow_I(iParticle), nStep_I(iParticle), Error_I(iParticle), &
+            ErrorGhost_I(iParticle)
+    end do
+    write(*,'(2(a,es8.1))') ' tolerances: max|f-fIn|/max <=', TolError, &
+         ', max|f2-f|/max <=', TolGhost
+    if(IsPass)then
+       write(*,'(a)') NameSub//': PASS'
+    else
+       write(*,'(a)') NameSub//': FAIL'
+    end if
+
+  contains
+    !==========================================================================
+    subroutine run_DriftRadial3d(Distr_C, Distr2_C, nStep, DiffMax)
+
+      ! Steps of the CFL limit from f = f2 = 0 at t = 0: f with the
+      ! boundary f DistrInner_II and DistrOuter_II, and f2 with Lower2_II
+      ! and Upper2_II (the outflow ghost f changed), until
+      ! max |Delta f| <= TolSteady*max f (at most nStepMax steps). DiffMax
+      ! is max |f2 - f| over all steps. Uses Momentum, Speed and iParticle.
+
+      real,    intent(out):: Distr_C(nPhi,nTheta,nR), &
+           Distr2_C(nPhi,nTheta,nR)
+      integer, intent(out):: nStep
+      real,    intent(out):: DiffMax
+
+      ! Changes of f and f2 in one step and the time steps [s]
+      real:: Delta_C(nPhi,nTheta,nR), Delta2_C(nPhi,nTheta,nR), Dt, Dt2
+      integer:: iStep
+      !------------------------------------------------------------------------
+      Distr_C = 0.0
+      Distr2_C = 0.0
+      DiffMax = 0.0
+      nStep = nStepMax
+      do iStep = 1, nStepMax
+         Dt = DtLong
+         call iterate_drift(Mesh, Momentum, Speed, Charge_I(iParticle), &
+              Cfl, Dt, Distr_C, Delta_C, LowerBc_II=DistrInner_II, &
+              UpperBc_II=DistrOuter_II)
+         Dt2 = DtLong
+         call iterate_drift(Mesh, Momentum, Speed, Charge_I(iParticle), &
+              Cfl, Dt2, Distr2_C, Delta2_C, LowerBc_II=Lower2_II, &
+              UpperBc_II=Upper2_II)
+         Distr_C = Distr_C + Delta_C
+         Distr2_C = Distr2_C + Delta2_C
+         DiffMax = max(DiffMax, maxval(abs(Distr2_C - Distr_C)))
+         if(maxval(abs(Delta_C)) <= TolSteady*maxval(Distr_C))then
+            nStep = iStep
+            EXIT
+         end if
+      end do
+
+    end subroutine run_DriftRadial3d
+    !==========================================================================
+    function b_radial(Xyz_D) result(B_D)
+
+      ! B [T] at Xyz_D [m]: B = a/|a|**2 with
+      ! a = (RMin*sin(theta)/r e_phi + e_z)/B0,
+      ! where sin(theta)/r e_phi = (-y, x, 0)/r**2
+
+      real, intent(in):: Xyz_D(3)
+      real:: B_D(3)
+
+      ! a = B/|B|**2 [1/T]
+      real:: BOverB2_D(3)
+      !------------------------------------------------------------------------
+      BOverB2_D = (RMin*rSun*[-Xyz_D(2), Xyz_D(1), 0.0]/sum(Xyz_D**2) &
+           + [0.0, 0.0, 1.0])/B0
+      B_D = BOverB2_D/sum(BOverB2_D**2)
+
+    end function b_radial
+    !==========================================================================
+  end subroutine test_DriftRadial3d
+  !============================================================================
+  subroutine test_DriftLine3d
+
+    ! Test of the drift with f on field lines: the rotation of
+    ! test_DriftRotation3d with f on radial lines, coupled in each time step
+    ! with the uniform r-theta-phi grid of SP_ModPerpDiffusion, as
+    ! diffuseperp_distribution couples Dperp (see test_Line2Sphere3d). The
+    ! production driver does not call the drift yet (#DRIFT T stops), so
+    ! the test makes each coupled step of Dt itself, from module routines:
+    !   1. Steps 1 and 3 of SP_ModPerpDiffusion: interp_distr_intersect
+    !      interpolates f on the lines to the points where they cross the
+    !      shells r = RPerp_C (linear in r between 2 nodes), and
+    !      interp_distr_uniform triangulates these points on each shell and
+    !      interpolates f to the cell centers XyzPerp_CB; all processors
+    !      get the grid f.
+    !   2. iterate_drift advances the grid f over Dt on the drift mesh of
+    !      the same grid (see below) in steps limited to the CFL number
+    !      Cfl; the last step ends at Dt.
+    !   3. Steps 5-7 of SP_ModPerpDiffusion (apply_source_linenode): the
+    !      change of the grid f over Dt, divided by Dt, is split into a
+    !      gain rate and a relative loss rate, which are interpolated to
+    !      the crossing points (bilinear in lon-colat) and to the line nodes
+    !      (linear in r) and applied there: f = f*max(0, 1 + Dt*LossRel) +
+    !      Dt*Gain.
+    ! The two grids are one: build_drift_mesh gets the faces RPerp_F [m],
+    ! ThetaPerp_F and PhiPerp_F [rad] of the uniform grid, so the drift
+    ! cell (i,j,k) is the cell (iPhiPerp,iThetaPerp,iRPerp) = (i,j,k) of
+    ! the uniform grid, in the same storage order (phi, theta, r).
+    ! iterate_drift takes the grid f at the cell centers as its cell
+    ! averages Distr_C (equal to second order), and its change Delta_C is
+    ! the change at the cell centers. The drift mesh is periodic in phi,
+    ! has no flux through the poles, and floats at the radial ends (the
+    ! rotation has no radial flux).
+    !
+    ! Setup (lengths in Rs, angles in deg):
+    ! - Grid: #DIFFUSIONPERP with nR x nTheta x nPhi cells, Linear in r
+    !   from RMin to RMax: 4 x 12 x 24 cells, refined by 2 in all
+    !   directions.
+    ! - Lines: straight radial lines from RMin to RMax through the centers
+    !   of a lat-lon partition of the sphere (nThetaLine rows from the
+    !   north pole, nPhiLine columns), split between the processors as in
+    !   a run, with nNode nodes uniform in ln(r) and B = B0*(RMin/r)**2:
+    !   18 x 36 lines (10 deg) with 13 nodes, refined by 2. The lines only
+    !   carry f: their B sets the line volumes of the particle number
+    !   (below), and the drift uses b_rotation on the grid.
+    ! - f at t = 0 at all nodes and momenta: the blob of
+    !   test_DriftRotation3d at the angles of the line, f0(theta, phi).
+    ! - Drift: b_rotation at the edge midpoints of the drift mesh
+    !   (set_drift_mesh). All momenta drift as a proton of 1 MeV (a
+    !   momentum-independent drift, as the coefficients of
+    !   test_Line2Sphere3d are), so f is the same at all momenta: the
+    !   test advances the grid f of the first momentum and uses its change
+    !   at all momenta (a run would call iterate_drift for each momentum).
+    ! - Time: nStep coupled steps of Dt to the time t of Omega(RMin)*t =
+    !   AngleRun = 90 deg (a quarter turn at RMin, 1/16 turn at RMax): 8
+    !   steps on the base grid, refined by 2. Omega(RMin)*Dt = 0.75*dPhi
+    !   is below Cfl*dPhi, so iterate_drift makes one step per coupled
+    !   step.
+    !
+    ! Exact solution (as in test_DriftRotation3d): f(r, theta, phi, t) =
+    ! f0(theta, phi - Omega(r)*t) with Omega(r) = (p*v/(3*q))/(B0*r**2).
+    !
+    ! Weights: the line volume that MFLAMPA uses, ds/B at a node (ds =
+    ! half the distances to the 2 neighbors, the full distance at the line
+    ! ends: Mass_C/n in ModAdvance, VolumeX_I in ModAdvancePoisson), times
+    ! the magnetic flux B0*RMin**2*dOmega of the line (dOmega of its
+    ! lat-lon cell); this is V = r**2*ds*dOmega. The number of particles
+    ! is N = sum(f*V). The rotation keeps N in any range of r, but the
+    ! exchange is not conservative: N on the lines changes.
+    !
+    ! Norms: relative max, L1 and L2 errors as in test_DriftRotation3d,
+    ! and the relative change of N, over the nodes of the band
+    ! RBandMin < r <= RBandMax: from the first to the next-to-last shell
+    ! center of the base grid, the same band for both grids. There, Step
+    ! 7 interpolates the rates of two shells, neither of them the last.
+    ! The boundary layers are reported (max error), not used in the norms:
+    ! - r <= RPerp_C(1): these nodes take the rates of shell 1, so they
+    !   turn with the rate of shell 1 (first order in the grid size);
+    ! - RPerp_C(nR-1) < r <= RPerp_C(nR), the last layer: Step 1 samples
+    !   the last shell partly from the first node above RPerp_C(nR),
+    !   which Step 7 does not change; the last shell mixes turned and
+    !   unturned f, and these nodes get wrong rates (no convergence);
+    ! - r > RPerp_C(nR): not changed by Step 7 (max |f - f0| must be 0).
+    !
+    ! Diagnostics (the zero drift is also a check):
+    ! - zero drift: the same coupled steps with p = v = 0 (iterate_drift
+    !   returns zero change), i.e. the exchange alone. Since the nodes get
+    !   the change of the grid f, not the grid f, f must not change at all.
+    ! - grid only: the drift alone on the same grid from f0 at the cell
+    !   centers with the same steps, compared with the exact f at the cell
+    !   centers (weights Volume_C, all cells): the transport error without
+    !   the exchange.
+    !
+    ! Outputs (on processor 0): a banner and the setup; a table of checks
+    ! with one row per level: the lines in use, nNode, the grid, nStep, the
+    ! number of iterate_drift steps, min f over the nodes and momenta, min
+    ! grid f over the steps and max |f(p) - f(p=1)|; the errors on the
+    ! nodes of the band and the relative change of N in the band and over
+    ! all nodes, with the orders of convergence (base to refined) of the
+    ! errors; the max errors of the boundary layers; the two diagnostics
+    ! (zero drift: max |f - f0|/max f0 and the relative change of N; grid
+    ! only: the errors with their orders, the relative change of
+    ! sum(f*Volume_C) and min f); the tolerances and PASS or FAIL.
+    ! Any number of MPI processors up to the number of lines: the sums are
+    ! made per line, and f does not depend on nProc.
+    !
+    ! Memory: as in test_Line2Sphere3d, the test calls the init routines
+    ! with nLine = 0 and allocates the line arrays (nVertexMax nodes per
+    ! line) itself; it sets the nodes in use only.
+
+    use ModMpi
+    use ModUtilities, ONLY: CON_stop, open_file, close_file
+    use ModIoUnit, ONLY: UnitTmp_
+    use ModReadParam, ONLY: read_file, read_init, read_line, &
+         read_command, n_line_read, lStringLine, read_echo_set
+    use SP_ModProc, ONLY: iComm, nProc, iError
+    use SP_ModSize, ONLY: nVertexMax
+    use SP_ModGrid, ONLY: nP, nMu, nLine, nLat, nLon, nLineAll, iLineAll0, &
+         nVertex_B, Used_B, MhData_VIB, State_VIB, LagrID_, X_, Z_, Bx_, &
+         Bz_, nMhData, nVar, R_, B_, D_, ilineall_to_lon_lat, &
+         get_other_state_var
+    use SP_ModDistribution, ONLY: init_dist => init, Distribution_CB
+    use SP_ModTurbulence, ONLY: DPerp_CB
+    use SP_ModUnit, ONLY: init_unit => init, Io2Si_V, UnitX_
+    use SP_ModPerpDiffusion, ONLY: read_param_dperp => read_param, &
+         init_dperp => init, interp_distr_intersect, interp_distr_uniform, &
+         apply_source_linenode, nRPerp, nThetaPerp, nPhiPerp, RPerp_C, &
+         ThetaPerp_C, PhiPerp_C, RPerp_F, ThetaPerp_F, PhiPerp_F
+
+    ! Levels: base and refined by 2 in all directions (grid, lines, nodes
+    ! in ln(r) and coupled steps)
+    integer, parameter:: nLevel = 2
+    ! Base grid nR x nTheta x nPhi, Linear in r from RMin to RMax
+    integer, parameter:: nCellBase_D(3) = [4, 12, 24]
+    ! Base lines: rows in theta, columns in phi, nodes per line
+    integer, parameter:: nThetaLineBase = 18, nPhiLineBase = 36, &
+         nNodeBase = 13
+    ! Coupled steps on the base grid
+    integer, parameter:: nStepBase = 8
+    ! Rotation angle at RMin at the final time [deg] and the CFL number
+    ! of iterate_drift
+    real, parameter:: AngleRun = 90.0, Cfl = 0.8
+    ! The particle of all momenta: kinetic energy [MeV]
+    real, parameter:: EnergyMeV = 1.0
+    ! Band of the norms [Rs]: from the first to the next-to-last shell
+    ! center of the base grid
+    real, parameter:: RBandMin = RMin + 0.5*(RMax - RMin)/nCellBase_D(1), &
+         RBandMax = RMax - 1.5*(RMax - RMin)/nCellBase_D(1)
+    ! Tolerances: the smallest orders of convergence (base to refined) of
+    ! the max, L1 and L2 errors in the band, and the largest |relative
+    ! change of N| in the band on the refined lines
+    real, parameter:: OrderMin_V(3) = [0.7, 1.3, 1.2], TolSum = 1e-2
+
+    ! Momentum [kg*m/s], speed [m/s] and p*v/(3*q) [V] of the particle, the
+    ! final time [s] and the coupled time step [s]
+    real:: Momentum, Speed, FluxScale, tFinal, Dt
+    ! Lines and grid of the current level: nodes per line, rows and
+    ! columns of lines, distance of the nodes in ln(r), coupled steps
+    integer:: nNode, nThetaLine, nPhiLine, nStep
+    real:: dLogNode
+    ! Drift mesh of the current grid and the number of drift steps
+    type(DriftMesh):: Mesh
+    integer:: nDriftStep
+    ! The test has allocated the line arrays (pointers of SP_ModGrid)
+    logical:: IsLineAllocated
+    ! For each level, on the line nodes: the relative max, L1, L2 errors in
+    ! the band; the relative change of N in the band and on all nodes, min
+    ! f, max |f(p) - f(p=1)|, min grid f over the steps; the max errors of
+    ! the boundary layers over max f0 (r <= RPerp_C(1), the last layer,
+    ! and max |f - f0| for r > RPerp_C(nR)); the lines in use and the drift
+    ! steps. Zero drift: max |f - f0|/max f0 and the relative change of N.
+    ! Grid only: the relative max, L1, L2 errors, the relative change of
+    ! sum(f*Volume_C) and min f over the steps.
+    real:: Error_VI(3,nLevel), Check_VI(5,nLevel), Layer_VI(3,nLevel), &
+         Zero_VI(2,nLevel), Grid_VI(5,nLevel)
+    integer:: nLineUsed_I(nLevel), nDriftStep_I(nLevel)
+    ! Orders of convergence (base to refined): line nodes and grid only
+    real:: Order_V(3), OrderGrid_V(3)
+    logical:: IsPass
+    integer:: iLevel
+    ! Title of the banner
+    character(len=*), parameter:: NameTitle = 'test_DriftLine3d: '// &
+         'the rotation with f on radial field lines'
+    character(len=*), parameter:: NameSub = 'test_DriftLine3d'
+    !--------------------------------------------------------------------------
+    ! Unit conversion: Io2Si_V(UnitX_) = Rs [m]
+    call init_unit
+    IsLineAllocated = .false.
+    ! The particle of all momenta and the time of AngleRun at RMin
+    call get_particle(EnergyMeV, cProtonMass, cElectronCharge, Momentum, &
+         Speed, FluxScale)
+    tFinal = AngleRun*cDegToRad*B0*(RMin*Io2Si_V(UnitX_))**2/abs(FluxScale)
+
+    ! Banner and the setup
+    if(iProc == 0)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+       write(*,'(a)') ' B/|B|**2 and f(t=0) of test_DriftRotation3d, '// &
+            'f on radial lines'
+       write(*,'(2(a,f3.1),3(a,i0),a)') ' grid Linear in r from ', RMin, &
+            ' to ', RMax, ' Rs, ', nCellBase_D(1), ' x ', nCellBase_D(2), &
+            ' x ', nCellBase_D(3), ' cells, refined 2x in all'
+       write(*,'(3(a,i0),a)') ' lines ', nThetaLineBase, ' x ', &
+            nPhiLineBase, ' with ', nNodeBase, &
+            ' nodes uniform in ln(r), B = B0*(RMin/r)**2, refined 2x'
+       write(*,'(a,es11.4,a,es11.4,a)') &
+            ' all momenta: proton 1 MeV, p*v/(3*q) =', FluxScale, &
+            ' V, t =', tFinal, ' s'
+       write(*,'(a,f0.1,a,i0,a,f4.2)') ' Omega(RMin)*t = ', AngleRun, &
+            ' deg in ', nStepBase, ' coupled steps (base), CFL = ', Cfl
+       write(*,'(a)') ' each step: f lines -> grid (Steps 1, 3), drift, '// &
+            'change -> nodes (Steps 5-7)'
+       write(*,'(2(a,f4.2),a)') ' N = sum(f*V), V = (ds/B)*B0*RMin**2'// &
+            '*dOmega; band ', RBandMin, ' < r <= ', RBandMax, ' Rs'
+    end if
+
+    do iLevel = 1, nLevel
+       call run_DriftLine3d(iLevel, IsZeroDrift=.false.)
+       call run_DriftLine3d(iLevel, IsZeroDrift=.true.)
+    end do
+
+    ! Free the line arrays
+    deallocate(MhData_VIB, State_VIB, nVertex_B, Used_B, Distribution_CB, &
+         DPerp_CB)
+    nLine = 0
+
+    Order_V = log(Error_VI(:,1)/Error_VI(:,nLevel))/log(real(2**(nLevel-1)))
+    OrderGrid_V = log(Grid_VI(1:3,1)/Grid_VI(1:3,nLevel)) &
+         /log(real(2**(nLevel-1)))
+    ! The last three checks are exact: max |change| <= 0 means no change
+    IsPass = all(Order_V >= OrderMin_V) &
+         .and. abs(Check_VI(1,nLevel)) <= TolSum &
+         .and. all(Check_VI(3,:) >= 0.0) .and. all(Check_VI(5,:) >= 0.0) &
+         .and. maxval(abs(Check_VI(4,:))) <= 0.0 &
+         .and. maxval(abs(Layer_VI(3,:))) <= 0.0 &
+         .and. maxval(abs(Zero_VI)) <= 0.0
+    do iLevel = 1, nLevel
+       IsPass = IsPass .and. nLineUsed_I(iLevel) == &
+            4**(iLevel-1)*nThetaLineBase*nPhiLineBase
+    end do
+
+    if(iProc /= 0) RETURN
+    write(*,'(a)') ' lines nNode  nR nTheta nPhi nStep drift'// &
+         '      min f min f grid max|f-f(p=1)|'
+    do iLevel = 1, nLevel
+       write(*,'(i6,i6,i4,i7,i5,2i6,2es11.3,es14.3)') &
+            nLineUsed_I(iLevel), 2**(iLevel-1)*(nNodeBase-1)+1, &
+            2**(iLevel-1)*nCellBase_D, 2**(iLevel-1)*nStepBase, &
+            nDriftStep_I(iLevel), Check_VI(3,iLevel), Check_VI(5,iLevel), &
+            Check_VI(4,iLevel)
+    end do
+    write(*,'(a)') NameSub//': relative errors of f at t in the band, '// &
+         'relative change of N'
+    write(*,'(a)') ' lines        nNode   max error    L1 error'// &
+         '    L2 error  dN/N band   dN/N all'
+    do iLevel = 1, nLevel
+       write(*,'(i4,a,i4,i7,3es12.4,2es11.3)') &
+            2**(iLevel-1)*nThetaLineBase, ' x', 2**(iLevel-1)*nPhiLineBase, &
+            2**(iLevel-1)*(nNodeBase-1)+1, Error_VI(:,iLevel), &
+            Check_VI(1:2,iLevel)
+    end do
+    write(*,'(a,3f12.2)') ' order base to refined', Order_V
+    write(*,'(a)') NameSub//': boundary layers, max|f - fExact|/max f0 '// &
+         '(not in the norms)'
+    write(*,'(a)') ' lines        nNode r<=RPerp_C(1) last layer'// &
+         ' r>RPerp_C(nR): max|f-f0|'
+    do iLevel = 1, nLevel
+       write(*,'(i4,a,i4,i7,es13.3,es11.3,es11.3)') &
+            2**(iLevel-1)*nThetaLineBase, ' x', 2**(iLevel-1)*nPhiLineBase, &
+            2**(iLevel-1)*(nNodeBase-1)+1, Layer_VI(:,iLevel)
+    end do
+    write(*,'(a)') NameSub//': zero drift (p = 0: the exchange alone)'
+    write(*,'(a)') ' lines        nNode max|f-f0|/max dsum(fV)/sum'
+    do iLevel = 1, nLevel
+       write(*,'(i4,a,i4,i7,es15.3,es13.3)') 2**(iLevel-1)*nThetaLineBase, &
+            ' x', 2**(iLevel-1)*nPhiLineBase, 2**(iLevel-1)*(nNodeBase-1)+1, &
+            Zero_VI(:,iLevel)
+    end do
+    write(*,'(a)') NameSub//': grid only (the drift alone from f0 at '// &
+         'the cell centers)'
+    write(*,'(a)') '  nR nTheta  nPhi   max error    L1 error    L2 error'// &
+         ' dsum(fV)/sum      min f'
+    do iLevel = 1, nLevel
+       write(*,'(i4,i7,i6,3es12.4,es13.3,es11.3)') &
+            2**(iLevel-1)*nCellBase_D, Grid_VI(:,iLevel)
+    end do
+    write(*,'(a,3f12.2)') ' order base to refined', OrderGrid_V
+    write(*,'(a,3f5.2)') ' tolerances: orders of the max, L1 and L2 '// &
+         'errors >=', OrderMin_V
+    write(*,'(a,es8.1,a)') ' |dN/N band| <=', TolSum, ' (refined), '// &
+         'min f >= 0, f(p) = f(p=1),'
+    write(*,'(a)') ' f unchanged for r > RPerp_C(nR) and for zero drift'
+    if(IsPass)then
+       write(*,'(a)') NameSub//': PASS'
+    else
+       write(*,'(a)') NameSub//': FAIL'
+    end if
+
+  contains
+    !==========================================================================
+    subroutine run_DriftLine3d(iLevel, IsZeroDrift)
+
+      ! One run on the grid and lines of level iLevel (1: base, 2:
+      ! refined): read the grid, set the lines and f at t = 0, make the
+      ! coupled steps to tFinal and compare f on the line nodes with the
+      ! exact f. IsZeroDrift: the drift has p = v = 0 (no change), so the
+      ! exchange runs alone; otherwise the drift alone on the grid (grid
+      ! only) follows.
+
+      integer, intent(in):: iLevel
+      logical, intent(in):: IsZeroDrift
+
+      ! Grid f (all momenta), its value before the drift, and df/dt over Dt
+      real, allocatable:: Distr_4D(:,:,:,:), DistrOld_4D(:,:,:,:), &
+           Source_4D(:,:,:,:)
+      ! Grid f of the first momentum and its change over Dt
+      real, allocatable:: Distr_C(:,:,:), Change_C(:,:,:)
+      ! Time step of apply_source_linenode at the line nodes
+      real, allocatable:: DtLine_CB(:,:,:)
+      ! Sums over the nodes of each line, zero for the lines of the other
+      ! processors (so they do not depend on nProc): N at t = 0 and at t
+      ! over all nodes and over the band, and over the band
+      ! sum(|f - fExact|*V), sum(fExact*V), sum((f - fExact)**2*V) and
+      ! sum(fExact**2*V)
+      integer, parameter:: nSum = 8
+      real, allocatable:: Sum_VI(:,:)
+      real:: Sum_V(nSum)
+      ! In the band: max |f - fExact| and max fExact; over all nodes and
+      ! momenta: max |f(p) - f(p=1)|, max |f - f0| and max f0; the max
+      ! |f - fExact| for r <= RPerp_C(1) and in the last layer, and max
+      ! |f - f0| for r > RPerp_C(nR)
+      real:: Max_I(8)
+      ! min f over all nodes and momenta, min grid f over the steps
+      real:: DistrMin, DistrMinGrid
+      ! Momentum and speed of the drift
+      real:: MomentumRun, SpeedRun
+      ! Grid only: sum(f*Volume_C) at t = 0, sums and maxima as above
+      real:: SumStart, SumGrid_V(4), MaxGrid_I(2)
+      ! Exact and numerical f, f0, line volume, angles of a line [rad], r
+      ! of a node [Rs] and [m], rotation angle [rad]
+      real:: Exact, Distr, Distr0, Volume, Theta, Phi, r, rSi, Angle
+      integer:: iStep, iP, iLine, iLineAll, iLat, iLon, iX, i, j, k
+      !------------------------------------------------------------------------
+      nNode = 2**(iLevel-1)*(nNodeBase-1) + 1
+      nThetaLine = 2**(iLevel-1)*nThetaLineBase
+      nPhiLine = 2**(iLevel-1)*nPhiLineBase
+      nStep = 2**(iLevel-1)*nStepBase
+      Dt = tFinal/nStep
+      if(IsZeroDrift)then
+         MomentumRun = 0.0; SpeedRun = 0.0
+      else
+         MomentumRun = Momentum; SpeedRun = Speed
+      end if
+
+      ! Grid, lines and f at t = 0; the drift mesh of the grid with the
+      ! B of test_DriftRotation3d at the edge midpoints
+      call set_param_drift_line(2**(iLevel-1)*nCellBase_D)
+      call set_lines_drift
+      call set_drift_mesh(RPerp_F, ThetaPerp_F, PhiPerp_F, b_rotation, Mesh)
+
+      allocate(Distr_4D(0:nP+1,nPhiPerp,nThetaPerp,nRPerp), &
+           DistrOld_4D(nP,nPhiPerp,nThetaPerp,nRPerp), &
+           Source_4D(0:nP+1,nPhiPerp,nThetaPerp,nRPerp), &
+           Distr_C(nPhiPerp,nThetaPerp,nRPerp), &
+           Change_C(nPhiPerp,nThetaPerp,nRPerp))
+      ! Time step of the line update on the nodes in use
+      allocate(DtLine_CB(nP,nVertexMax,nLine))
+      DtLine_CB(:,1:nNode,:) = Dt
+
+      ! Coupled steps
+      nDriftStep = 0
+      DistrMinGrid = huge(1.0)
+      do iStep = 1, nStep
+         ! 1. Steps 1 and 3: f on the lines to the grid (all processors)
+         call interp_distr_intersect
+         call interp_distr_uniform(Distr_4D)
+         DistrOld_4D = Distr_4D(1:nP,:,:,:)
+         ! 2. The grid f of the first momentum drifts over Dt; f and the
+         ! drift do not depend on p, so its change is used at all momenta
+         Distr_C = Distr_4D(1,:,:,:)
+         call advance_drift(Distr_C, MomentumRun, SpeedRun)
+         DistrMinGrid = min(DistrMinGrid, minval(Distr_C))
+         Change_C = Distr_C - Distr_4D(1,:,:,:)
+         Source_4D = 0.0
+         do iP = 1, nP
+            Source_4D(iP,:,:,:) = Change_C/Dt
+         end do
+         ! 3. Steps 5-7: the change of the grid f to the line nodes
+         call apply_source_linenode(Source_4D, DistrOld_4D, DtLine_CB)
+      end do
+
+      ! Compare with the exact f on the lines of this processor. All
+      ! momenta have the same f: check it and use the first momentum. f at
+      ! t = 0 is f0 = exact_rotation(Theta, Phi, 0.0) at all nodes.
+      allocate(Sum_VI(nSum,nLineAll))
+      Sum_VI = 0.0
+      Max_I = 0.0
+      DistrMin = huge(1.0)
+      do iLine = 1, nLine
+         if(.not.Used_B(iLine)) CYCLE
+         iLineAll = iLineAll0 + iLine
+         call line_angles(iLine, iLat, iLon, Theta, Phi)
+         Distr0 = exact_rotation(Theta, Phi, 0.0)
+         do iX = 1, nVertex_B(iLine)
+            r = State_VIB(R_,iX,iLine)
+            rSi = r*Io2Si_V(UnitX_)
+            Angle = FluxScale*tFinal/(B0*rSi**2)
+            if(IsZeroDrift) Angle = 0.0
+            Exact  = exact_rotation(Theta, Phi, Angle)
+            Distr  = Distribution_CB(1,1,iX,iLine)
+            Volume = volume_node(iLine, iX)
+            ! N at t = 0 and t over all nodes
+            Sum_VI(1:2,iLineAll) = Sum_VI(1:2,iLineAll) + Volume* &
+                 [Distr0, Distr]
+            if(r > RBandMin .and. r <= RBandMax)then
+               ! The band: N at t = 0 and t, and the sums of the errors
+               Sum_VI(3:nSum,iLineAll) = Sum_VI(3:nSum,iLineAll) + Volume* &
+                    [Distr0, Distr, abs(Distr - Exact), Exact, &
+                    (Distr - Exact)**2, Exact**2]
+               Max_I(1) = max(Max_I(1), abs(Distr - Exact))
+               Max_I(2) = max(Max_I(2), Exact)
+            else if(rSi <= RPerp_C(1))then
+               ! Below the first shell center: the rates of shell 1
+               Max_I(6) = max(Max_I(6), abs(Distr - Exact))
+            else if(rSi > RPerp_C(nRPerp))then
+               ! Above the last shell center: not changed by Step 7
+               Max_I(8) = max(Max_I(8), abs(Distr - Distr0))
+            else if(rSi > RPerp_C(nRPerp-1))then
+               ! The last layer, between the last two shell centers
+               Max_I(7) = max(Max_I(7), abs(Distr - Exact))
+            end if
+            Max_I(3) = max(Max_I(3), &
+                 maxval(abs(Distribution_CB(1:nP,1,iX,iLine) - Distr)))
+            Max_I(4) = max(Max_I(4), &
+                 maxval(abs(Distribution_CB(1:nP,1:nMu,iX,iLine) - Distr0)))
+            Max_I(5) = max(Max_I(5), Distr0)
+            DistrMin = min(DistrMin, &
+                 minval(Distribution_CB(1:nP,1:nMu,iX,iLine)))
+         end do
+      end do
+      ! Collect the sums of all lines and add them up in the same order on
+      ! every processor; collect the extrema
+      call MPI_allreduce(MPI_IN_PLACE, Sum_VI, nSum*nLineAll, MPI_REAL, &
+           MPI_SUM, iComm, iError)
+      Sum_V = 0.0
+      do iLineAll = 1, nLineAll
+         Sum_V = Sum_V + Sum_VI(:,iLineAll)
+      end do
+      call MPI_allreduce(MPI_IN_PLACE, Max_I, 8, MPI_REAL, MPI_MAX, &
+           iComm, iError)
+      call MPI_allreduce(MPI_IN_PLACE, DistrMin, 1, MPI_REAL, MPI_MIN, &
+           iComm, iError)
+
+      if(IsZeroDrift)then
+         ! The exchange alone: f must not change
+         Zero_VI(:,iLevel) = [Max_I(4)/Max_I(5), &
+              (Sum_V(2) - Sum_V(1))/Sum_V(1)]
+      else
+         Error_VI(:,iLevel) = [Max_I(1)/Max_I(2), Sum_V(5)/Sum_V(6), &
+              sqrt(Sum_V(7)/Sum_V(8))]
+         Check_VI(:,iLevel) = [(Sum_V(4) - Sum_V(3))/Sum_V(3), &
+              (Sum_V(2) - Sum_V(1))/Sum_V(1), DistrMin, Max_I(3), &
+              DistrMinGrid]
+         Layer_VI(:,iLevel) = Max_I(6:8)/Max_I(5)
+         ! The lines in use (check_dist_neg drops a line with f < 0)
+         nLineUsed_I(iLevel) = count(Used_B(1:nLine))
+         call MPI_allreduce(MPI_IN_PLACE, nLineUsed_I(iLevel), 1, &
+              MPI_INTEGER, MPI_SUM, iComm, iError)
+         nDriftStep_I(iLevel) = nDriftStep
+
+         ! Grid only: the drift alone from f0 at the cell centers, the same
+         ! steps, compared with the exact f at the cell centers
+         do k = 1, nRPerp; do j = 1, nThetaPerp; do i = 1, nPhiPerp
+            Distr_C(i,j,k) = exact_rotation(ThetaPerp_C(j), PhiPerp_C(i), 0.0)
+         end do; end do; end do
+         SumStart = sum(Distr_C*Mesh%Volume_C)
+         Grid_VI(5,iLevel) = minval(Distr_C)
+         do iStep = 1, nStep
+            call advance_drift(Distr_C, Momentum, Speed)
+            Grid_VI(5,iLevel) = min(Grid_VI(5,iLevel), minval(Distr_C))
+         end do
+         SumGrid_V = 0.0
+         MaxGrid_I = 0.0
+         do k = 1, nRPerp
+            Angle = FluxScale*tFinal/(B0*RPerp_C(k)**2)
+            do j = 1, nThetaPerp; do i = 1, nPhiPerp
+               Exact = exact_rotation(ThetaPerp_C(j), PhiPerp_C(i), Angle)
+               Distr = Distr_C(i,j,k)
+               Volume = Mesh%Volume_C(i,j,k)
+               SumGrid_V = SumGrid_V + Volume*[abs(Distr - Exact), Exact, &
+                    (Distr - Exact)**2, Exact**2]
+               MaxGrid_I(1) = max(MaxGrid_I(1), abs(Distr - Exact))
+               MaxGrid_I(2) = max(MaxGrid_I(2), Exact)
+            end do; end do
+         end do
+         Grid_VI(1:4,iLevel) = [MaxGrid_I(1)/MaxGrid_I(2), &
+              SumGrid_V(1)/SumGrid_V(2), sqrt(SumGrid_V(3)/SumGrid_V(4)), &
+              (sum(Distr_C*Mesh%Volume_C) - SumStart)/SumStart]
+      end if
+
+      deallocate(Distr_4D, DistrOld_4D, Source_4D, Distr_C, Change_C, &
+           DtLine_CB, Sum_VI)
+
+    end subroutine run_DriftLine3d
+    !==========================================================================
+    subroutine advance_drift(Distr_C, MomentumIn, SpeedIn)
+
+      ! Advance the grid f of one momentum over the coupled step Dt with
+      ! iterate_drift (a proton of momentum MomentumIn and speed SpeedIn):
+      ! its steps are limited to the CFL number Cfl, and the last one ends
+      ! at Dt, as in test_DriftRotation3d
+
+      real, intent(inout):: Distr_C(:,:,:)
+      real, intent(in):: MomentumIn, SpeedIn
+
+      ! Change of f in one drift step, the time [s] since the start of the
+      ! coupled step, the time left and the drift time step [s]
+      real:: Delta_C(nPhiPerp,nThetaPerp,nRPerp), Time, DtLeft, DtDrift
+      !------------------------------------------------------------------------
+      Time = 0.0
+      do
+         DtLeft = Dt - Time
+         DtDrift = DtLeft
+         call iterate_drift(Mesh, MomentumIn, SpeedIn, cElectronCharge, &
+              Cfl, DtDrift, Distr_C, Delta_C)
+         Distr_C = Distr_C + Delta_C
+         nDriftStep = nDriftStep + 1
+         if(DtDrift >= DtLeft) EXIT
+         Time = Time + DtDrift
+      end do
+
+    end subroutine advance_drift
+    !==========================================================================
+    subroutine set_lines_drift
+
+      ! Lines of this processor (nNode nodes, nThetaLine x nPhiLine lines),
+      ! the background along them, f at t = 0 at all momenta and Dperp = 0
+      ! (interp_distr_intersect interpolates it too). The lines are split
+      ! between the processors as in init of SP_ModGrid; the line arrays
+      ! get the shapes of a run (see the memory note above).
+
+      integer:: iLine, iX, iLat, iLon
+      ! Angles of the line [rad], its direction, r of a node [Rs]
+      real:: Theta, Phi, Dir_D(3), r
+      character(len=*), parameter:: NameSub = 'set_lines_drift'
+      !------------------------------------------------------------------------
+      ! Lines of this processor: iLineAll0+1 to iLineAll0+nLine
+      nLat = nThetaLine; nLon = nPhiLine; nLineAll = nLat*nLon
+      if(nLineAll < nProc) call CON_stop(NameSub//': nProc > nLineAll')
+      iLineAll0 = (iProc*nLineAll)/nProc
+      nLine = ((iProc + 1)*nLineAll)/nProc - iLineAll0
+
+      ! Line arrays with nVertexMax nodes per line, as in a run
+      if(IsLineAllocated) deallocate(MhData_VIB, State_VIB, nVertex_B, &
+           Used_B)
+      allocate(MhData_VIB(LagrID_:nMhData,nVertexMax,nLine), &
+           State_VIB(nMhData+1:nVar,nVertexMax,nLine), nVertex_B(nLine), &
+           Used_B(nLine))
+      IsLineAllocated = .true.
+      if(allocated(Distribution_CB)) deallocate(Distribution_CB)
+      allocate(Distribution_CB(0:nP+1,nMu,nVertexMax,nLine))
+      if(allocated(DPerp_CB)) deallocate(DPerp_CB)
+      allocate(DPerp_CB(nP,nVertexMax,nLine))
+      nVertex_B = nNode
+      Used_B = .true.
+
+      ! Background: radial lines, nodes uniform in ln(r), B ~ 1/r**2, and
+      ! the other MHD data zero as in init_stand_alone
+      dLogNode = log(RMax/RMin)/(nNode - 1)
+      do iLine = 1, nLine
+         call line_angles(iLine, iLat, iLon, Theta, Phi)
+         Dir_D = [sin(Theta)*cos(Phi), sin(Theta)*sin(Phi), cos(Theta)]
+         do iX = 1, nNode
+            r = RMin*exp((iX - 1)*dLogNode)
+            MhData_VIB(:,iX,iLine) = 0.0
+            MhData_VIB(LagrID_,iX,iLine) = real(iX)
+            MhData_VIB(X_:Z_,iX,iLine) = r*Dir_D
+            MhData_VIB(Bx_:Bz_,iX,iLine) = B0*(RMin/r)**2*Dir_D
+            State_VIB(:,iX,iLine) = 0.0
+         end do
+      end do
+      ! B, distances, r etc. along the lines (State_VIB), as in a run
+      call get_other_state_var
+
+      ! f at t = 0 (the blob at the angles of the line) and Dperp = 0
+      do iLine = 1, nLine
+         call line_angles(iLine, iLat, iLon, Theta, Phi)
+         Distribution_CB(:,:,1:nNode,iLine) = exact_rotation(Theta, Phi, 0.0)
+         DPerp_CB(:,1:nNode,iLine) = 0.0
+      end do
+
+    end subroutine set_lines_drift
+    !==========================================================================
+    subroutine line_angles(iLine, iLat, iLon, Theta, Phi)
+
+      ! Row iLat, column iLon, colatitude Theta and longitude Phi [rad] of
+      ! the line iLine of this processor: the center of its lat-lon cell
+
+      integer, intent(in) :: iLine
+      integer, intent(out):: iLat, iLon
+      real,    intent(out):: Theta, Phi
+      !------------------------------------------------------------------------
+      call ilineall_to_lon_lat(iLineAll0 + iLine, iLon, iLat)
+      Theta = (iLat - 0.5)*cPi/nThetaLine
+      Phi   = (iLon - 0.5)*cTwoPi/nPhiLine
+
+    end subroutine line_angles
+    !==========================================================================
+    real function volume_node(iLine, iX)
+
+      ! Line volume [Rs**3] of node iX of line iLine of this processor: ds/B
+      ! as MFLAMPA uses it (ds = half the distances to the 2 neighbors, the
+      ! full distance at the line ends), times the magnetic flux
+      ! B0*RMin**2*dOmega of the line, dOmega of its lat-lon cell
+
+      integer, intent(in):: iLine, iX
+
+      integer:: iLat, iLon, iEnd
+      real:: Theta, Phi, dTheta, Ds
+      !------------------------------------------------------------------------
+      iEnd = nVertex_B(iLine)
+      if(iX == 1)then
+         Ds = State_VIB(D_,1,iLine)
+      else if(iX == iEnd)then
+         Ds = State_VIB(D_,iEnd-1,iLine)
+      else
+         Ds = 0.5*(State_VIB(D_,iX-1,iLine) + State_VIB(D_,iX,iLine))
+      end if
+      call line_angles(iLine, iLat, iLon, Theta, Phi)
+      dTheta = cPi/nThetaLine
+      volume_node = Ds/State_VIB(B_,iX,iLine)*B0*RMin**2*cTwoPi/nPhiLine &
+           *(cos(Theta - 0.5*dTheta) - cos(Theta + 0.5*dTheta))
+
+    end function volume_node
+    !==========================================================================
+    subroutine set_param_drift_line(nCell_D)
+
+      ! Read #DIFFUSIONPERP with read_param of SP_ModPerpDiffusion, as a
+      ! run does: the uniform grid of nCell_D = (nR, nTheta, nPhi) cells,
+      ! Linear in r from RMin to RMax (DPerpRatio = 0, Dperp is not used
+      ! here). The command is written into a file, read and broadcast by
+      ! ModReadParam; the file is deleted after reading. Then init of
+      ! SP_ModDistribution (momentum grid, first call only) and init of
+      ! SP_ModPerpDiffusion (grid, face areas and volumes) with nLine = 0.
+
+      integer, intent(in):: nCell_D(3)
+
+      character(len=*), parameter:: NameParamFile = &
+           'test_driftline_PARAM.in'
+      character(len=*), parameter:: StringTab = char(9)//char(9)//char(9)
+      character(len=lStringLine):: NameCommand
+      character(len=*), parameter:: NameSub = 'set_param_drift_line'
+      !------------------------------------------------------------------------
+      if(iProc == 0)then
+         call open_file(File=NameParamFile, NameCaller=NameSub)
+         write(UnitTmp_,'(a)')      '#DIFFUSIONPERP'
+         write(UnitTmp_,'(a)')      'T'//StringTab//'UseDiffusionPerp'
+         write(UnitTmp_,'(a)')      'UseDPerpRatio'//StringTab//'TypeDPerp'
+         write(UnitTmp_,'(es22.15,a)') 0.0, StringTab//'DPerpRatio'
+         write(UnitTmp_,'(i0,a)')   nCell_D(1), StringTab//'nRPerp'
+         write(UnitTmp_,'(f0.2,a)') RMin, StringTab//'RMinPerp'
+         write(UnitTmp_,'(f0.2,a)') RMax, StringTab//'RMaxPerp'
+         write(UnitTmp_,'(a)')      'Linear'//StringTab//'ScaleRPerp'
+         write(UnitTmp_,'(i0,a)')   nCell_D(2), StringTab//'nThetaPerp'
+         write(UnitTmp_,'(i0,a)')   nCell_D(3), StringTab//'nPhiPerp'
+         write(UnitTmp_,'(a)')      'F'//StringTab//'DoTestDPerp'
+         call close_file(NameCaller=NameSub)
+      end if
+      ! Quiet: no 'read and broadcast' line, and no echo of the
+      ! parameters (read_file turns the echo on, on processor 0)
+      call read_file(NameParamFile, iComm, IsVerbose=.false.)
+      call read_echo_set(.false.)
+      if(iProc == 0)then
+         call open_file(File=NameParamFile, Status='old', NameCaller=NameSub)
+         call close_file(Status='delete', NameCaller=NameSub)
+      end if
+      call read_init(nLineIn=n_line_read())
+      do
+         if(.not.read_line()) EXIT
+         if(.not.read_command(NameCommand)) CYCLE
+         select case(NameCommand)
+         case('#DIFFUSIONPERP')
+            call read_param_dperp(NameCommand)
+         case default
+            call CON_stop(NameSub//': unknown command '//NameCommand)
+         end select
+      end do
+      ! Momentum grid and the uniform grid, with no lines
+      nLine = 0
+      call init_dist
+      call init_dperp
+      ! read_param changes an odd nTheta, and nR if it is less than nProc
+      if(nRPerp /= nCell_D(1) .or. nThetaPerp /= nCell_D(2) .or. &
+           nPhiPerp /= nCell_D(3)) call CON_stop(NameSub// &
+           ': grid changed by read_param (odd nTheta or nR < nProc?)')
+
+    end subroutine set_param_drift_line
+    !==========================================================================
+  end subroutine test_DriftLine3d
+  !============================================================================
+  subroutine set_drift_mesh(RFace_I, ThetaFace_I, PhiFace_I, b_field, Mesh)
+
+    ! Step 1 of SP_ModDrift for an analytic field: the Cartesian B of
+    ! b_field at the midpoints of all edges (see the header of SP_ModDrift),
+    ! then build_drift_mesh (Steps 2-3). RFace_I is in m, the angles in rad.
+
+    real, intent(in):: RFace_I(:), ThetaFace_I(:), PhiFace_I(:)
+    interface
+       function b_field(Xyz_D) result(B_D)
+         ! B [T] at the point Xyz_D [m]
+         real, intent(in):: Xyz_D(3)
+         real:: B_D(3)
+       end function b_field
+    end interface
+    type(DriftMesh), intent(out):: Mesh
+
+    integer:: nR, nTheta, nPhi, i, j, k
+    ! B at the midpoints of the r, theta and phi edges
+    real, allocatable:: BxyzR_DIII(:,:,:,:), BxyzTheta_DIII(:,:,:,:), &
+         BxyzPhi_DIII(:,:,:,:)
+    ! Midpoint of an edge
+    real:: Xyz_D(3)
+    !--------------------------------------------------------------------------
+    nR = size(RFace_I) - 1
+    nTheta = size(ThetaFace_I) - 1
+    nPhi = size(PhiFace_I) - 1
+    allocate(BxyzR_DIII(3,nPhi,nTheta+1,nR), &
+         BxyzTheta_DIII(3,nPhi,nTheta,nR+1), &
+         BxyzPhi_DIII(3,nPhi,nTheta+1,nR+1))
+    ! The r edges at ThetaFace_I(j) and PhiFace_I(i)
+    do k = 1, nR; do j = 1, nTheta+1; do i = 1, nPhi
+       call sph_to_xyz(0.5*(RFace_I(k) + RFace_I(k+1)), ThetaFace_I(j), &
+            PhiFace_I(i), Xyz_D)
+       BxyzR_DIII(:,i,j,k) = b_field(Xyz_D)
+    end do; end do; end do
+    do k = 1, nR+1
+       ! The theta edges at RFace_I(k) and PhiFace_I(i)
+       do j = 1, nTheta; do i = 1, nPhi
+          call sph_to_xyz(RFace_I(k), &
+               0.5*(ThetaFace_I(j) + ThetaFace_I(j+1)), PhiFace_I(i), Xyz_D)
+          BxyzTheta_DIII(:,i,j,k) = b_field(Xyz_D)
+       end do; end do
+       ! The phi edges at RFace_I(k) and ThetaFace_I(j)
+       do j = 1, nTheta+1; do i = 1, nPhi
+          call sph_to_xyz(RFace_I(k), ThetaFace_I(j), &
+               0.5*(PhiFace_I(i) + PhiFace_I(i+1)), Xyz_D)
+          BxyzPhi_DIII(:,i,j,k) = b_field(Xyz_D)
+       end do; end do
+    end do
+    call build_drift_mesh(RFace_I, ThetaFace_I, PhiFace_I, BxyzR_DIII, &
+         BxyzTheta_DIII, BxyzPhi_DIII, Mesh)
+    deallocate(BxyzR_DIII, BxyzTheta_DIII, BxyzPhi_DIII)
+
+  end subroutine set_drift_mesh
+  !============================================================================
+  subroutine get_particle(EnergyMeV, Mass, Charge, Momentum, Speed, &
+       FluxScale)
+
+    ! Momentum [kg*m/s], speed [m/s] and p*v/(3*q) [V = T*m**2/s] of a
+    ! particle with the kinetic energy Ek = EnergyMeV [MeV], the rest mass
+    ! Mass [kg] and the charge Charge [C]:
+    ! p*c = sqrt(Ek*(Ek + 2*m*c**2)) and v = p*c**2/(Ek + m*c**2)
+
+    real, intent(in):: EnergyMeV, Mass, Charge
+    real, intent(out):: Momentum, Speed, FluxScale
+
+    ! Kinetic and rest energies [J]
+    real:: Energy, RestEnergy
+    !--------------------------------------------------------------------------
+    Energy = EnergyMeV*cMeV
+    RestEnergy = Mass*cLightSpeed**2
+    Momentum = sqrt(Energy*(Energy + 2*RestEnergy))/cLightSpeed
+    Speed = Momentum*cLightSpeed**2/(Energy + RestEnergy)
+    FluxScale = Momentum*Speed/(3*Charge)
+
+  end subroutine get_particle
+  !============================================================================
+end module ModTestDrift
+!==============================================================================
 program test_transport
 
   use ModTestDperp, ONLY: test_UniSphere3d, test_R2Sphere3d, &
        test_Line2Sphere3d
+  use ModTestDrift, ONLY: test_DriftRotation3d, test_DriftUniform3d, &
+       test_DriftRadial3d, test_DriftLine3d
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -1828,7 +3596,16 @@ program test_transport
   ! The test names are not case sensitive
   call lower_case(NameTest)
   select case(NameTest)
-  case('', 'dperp')
+  case('')
+     ! All tests of ModTestDperp, then all tests of ModTestDrift
+     call test_UniSphere3d
+     call test_R2Sphere3d
+     call test_Line2Sphere3d
+     call test_DriftRotation3d
+     call test_DriftUniform3d
+     call test_DriftRadial3d
+     call test_DriftLine3d
+  case('dperp')
      ! All tests of ModTestDperp
      call test_UniSphere3d
      call test_R2Sphere3d
@@ -1839,8 +3616,24 @@ program test_transport
      call test_R2Sphere3d
   case('line2sphere3d')
      call test_Line2Sphere3d
+  case('drift')
+     ! All tests of ModTestDrift
+     call test_DriftRotation3d
+     call test_DriftUniform3d
+     call test_DriftRadial3d
+     call test_DriftLine3d
+  case('driftrotation', 'driftrotation3d')
+     call test_DriftRotation3d
+  case('driftuniform', 'driftuniform3d')
+     call test_DriftUniform3d
+  case('driftradial', 'driftradial3d')
+     call test_DriftRadial3d
+  case('driftline', 'driftline3d')
+     call test_DriftLine3d
   case default
-     call CON_stop('test_transport: unknown test '//trim(NameTest))
+     call CON_stop('test_transport: unknown test '//trim(NameTest)// &
+          '; use dperp, unisphere3d, r2sphere3d, line2sphere3d, drift, '// &
+          'driftrotation, driftuniform, driftradial or driftline')
   end select
 
   call MPI_finalize(iError)

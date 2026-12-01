@@ -245,7 +245,7 @@ contains
   end function edge_circulation
   !============================================================================
   subroutine iterate_drift(Mesh, MomentumSi, SpeedSi, ChargeSi, CflIn, Dt, &
-       Distr_C, Delta_C, LowerBc_II, UpperBc_II)
+       Distr_C, Delta_C, LowerBc_II, UpperBc_II, UseParabolicPhi)
     ! Steps 4-6 (see the module header), for one momentum and substep.
     ! One time-accurate drift substep on the mesh, at one p for isotropic f.
     ! Return f(t+Dt)-f(t), not df/dt; Dt is reduced to satisfy the CFL bound.
@@ -257,8 +257,12 @@ contains
     real, intent(in) :: Distr_C(:,:,:)
     real, intent(out) :: Delta_C(:,:,:)
     real, optional, intent(in) :: LowerBc_II(:,:), UpperBc_II(:,:)
+    ! Opt in for smooth distributions on uniform, longitude-only rings.
+    ! Without this request, iterate_drift always uses the traditional TVD path.
+    logical, optional, intent(in) :: UseParabolicPhi
     integer :: nPhi, nTheta, nR, i, j, k, iSrc, jSrc, kSrc
     real :: FluxScale, RateMax, Rate
+    logical :: DidAdvance
     real, allocatable :: Distr_G(:,:,:), Volume_G(:,:,:)
     real, allocatable :: QPhi_FII(:,:,:), QTheta_IFI(:,:,:), QR_IIF(:,:,:)
     !--------------------------------------------------------------------------
@@ -282,6 +286,15 @@ contains
     nPhi = size(Distr_C,1); nTheta = size(Distr_C,2); nR = size(Distr_C,3)
     if(present(LowerBc_II)) call check_boundary(LowerBc_II, nPhi, nTheta)
     if(present(UpperBc_II)) call check_boundary(UpperBc_II, nPhi, nTheta)
+
+    ! Only truly longitude-only uniform rings take the parabolic path.
+    ! The full multidimensional update (including radial BCs) is unchanged.
+    if(present(UseParabolicPhi)) then
+       if(UseParabolicPhi .and. .not.(present(LowerBc_II) .or. present(UpperBc_II))) then
+          call try_advance_phi_rings(Mesh, FluxScale, CflIn, Dt, Distr_C, Delta_C, DidAdvance)
+          if(DidAdvance) RETURN
+       end if
+    end if
 
     ! Prescribed face increments for ModPoissonBracket's (phi,theta,r)
     ! ordering. Its index i=0 denotes the lower face of physical cell i=1;
@@ -350,6 +363,108 @@ contains
          DtIn=Dt, IsPeriodicIn_D=[.true.,.false.,.false.])
     ! Step 7 (Mesh to field lines) belongs to the caller: remap Delta_C.
   end subroutine iterate_drift
+  !============================================================================
+  subroutine try_advance_phi_rings(Mesh, FluxScale, CflIn, Dt, Distr_C, Delta_C, DidAdvance)
+    ! A logically uniform periodic longitude ring with phi-independent flux
+    ! and no transverse flux is a constant-speed scalar transport problem.
+    ! Integrate a conservative parabola over the part swept through a face
+    ! in Dt. Limit the amount exported to [0,cell amount], not the peak
+    ! to a neighboring cell average. This is positive but not strictly TVD.
+    type(DriftMesh), intent(in) :: Mesh
+    real, intent(in) :: FluxScale, CflIn, Distr_C(:,:,:)
+    real, intent(inout) :: Dt, Delta_C(:,:,:)
+    logical, intent(out) :: DidAdvance
+    real, parameter :: RelTol = min(512.0*epsilon(1.0),1.0e-12)
+    integer :: nPhi, nTheta, nR, i, j, k, iUp, iDown, iUp2, iDown2, iSign
+    real :: Curl, MaxCurl, Tol, Vol, RateMax, Q, Mu, FScale, F, FUp, FDown
+    real :: FUp2, FDown2, Slope, Curv, CurvUp, CurvDown, CurvBound
+    real :: FLo, FHi, DevLo, DevHi, Xi, Dev, Limit
+    real, allocatable :: Export_I(:)
+    !--------------------------------------------------------------------------
+    DidAdvance = .false.
+    nPhi = size(Distr_C,1); nTheta = size(Distr_C,2); nR = size(Distr_C,3)
+    if(nPhi < 4) RETURN
+    ! Test the discrete fluxes, not the name or coordinates of the test.
+    ! Scale the zero-flux check locally to each adjacent longitude ring;
+    ! even a small transverse flux in a slow ring selects the general path.
+    RateMax = 0.0
+    do k=1,nR; do j=1,nTheta
+       Vol = Mesh%Volume_C(1,j,k); Curl = Mesh%CurlPhi_FII(1,j,k)
+       if(.not. all(ieee_is_finite(Mesh%Volume_C(:,j,k))) .or. Vol <= 0.0) RETURN
+       if(.not. all(ieee_is_finite(Mesh%CurlPhi_FII(:,j,k)))) RETURN
+       if(maxval(abs(Mesh%Volume_C(:,j,k)-Vol)) > RelTol*Vol) RETURN
+       MaxCurl = maxval(abs(Mesh%CurlPhi_FII(:,j,k))); Tol = RelTol*MaxCurl
+       if(maxval(abs(Mesh%CurlPhi_FII(:,j,k)-Curl)) > Tol) RETURN
+       if(.not. all(ieee_is_finite(Mesh%CurlTheta_IFI(:,j:j+1,k)))) RETURN
+       if(.not. all(ieee_is_finite(Mesh%CurlR_IIF(:,j,k:k+1)))) RETURN
+       if(maxval(abs(Mesh%CurlTheta_IFI(:,j:j+1,k))) > Tol) RETURN
+       if(maxval(abs(Mesh%CurlR_IIF(:,j,k:k+1))) > Tol) RETURN
+       Q = FluxScale*Curl
+       RateMax = max(RateMax, abs(Q)/minval(Mesh%Volume_C(:,j,k)))
+    end do; end do
+    if(.not. ieee_is_finite(RateMax) .or. RateMax == 0.0) RETURN
+    if(Dt >= 1.0) then
+       if(RateMax > CflIn/Dt) Dt = CflIn/RateMax
+    else
+       if(Dt*RateMax > CflIn) Dt = CflIn/RateMax
+    end if
+    DidAdvance = .true.
+    allocate(Export_I(nPhi))
+    do k=1,nR; do j=1,nTheta
+       Q = FluxScale*Mesh%CurlPhi_FII(1,j,k)
+       if(Q == 0.0) CYCLE
+       iSign = 1
+       if(Q < 0.0) iSign = -1
+       do i=1,nPhi
+          iUp = modulo(i-iSign-1,nPhi)+1
+          iDown = modulo(i+iSign-1,nPhi)+1
+          iUp2 = modulo(i-2*iSign-1,nPhi)+1
+          iDown2 = modulo(i+2*iSign-1,nPhi)+1
+          Mu = min(1.0, (abs(Q)/Mesh%Volume_C(i,j,k))*Dt)
+          FScale = max(Distr_C(i,j,k), Distr_C(iUp,j,k), Distr_C(iDown,j,k), &
+               Distr_C(iUp2,j,k), Distr_C(iDown2,j,k))
+          Export_I(i) = 0.0
+          if(FScale == 0.0) CYCLE
+          F = Distr_C(i,j,k)/FScale
+          FUp = Distr_C(iUp,j,k)/FScale; FDown = Distr_C(iDown,j,k)/FScale
+          FUp2 = Distr_C(iUp2,j,k)/FScale; FDown2 = Distr_C(iDown2,j,k)/FScale
+          Slope = 0.5*(FDown-FUp)
+          Curv = (FDown-F)-(F-FUp)
+          CurvUp = (F-FUp)-(FUp-FUp2)
+          CurvDown = (FDown2-FDown)-(FDown-F)
+          CurvBound = 0.0
+          if((Curv > 0.0 .and. CurvUp > 0.0 .and. CurvDown > 0.0) .or. &
+               (Curv < 0.0 .and. CurvUp < 0.0 .and. CurvDown < 0.0)) &
+               CurvBound = sign(min(abs(Curv),abs(CurvUp),abs(CurvDown)),Curv)
+          ! Bound reconstructed values by neighbor means. Near smooth
+          ! extrema, undo their averaging bias: a quadratic extremum
+          ! can lie up to |second difference|/6 beyond the nearest mean.
+          FLo = max(0.0, min(F,FUp,FDown)-max(0.0,CurvBound)/6.0)
+          FHi = max(F,FUp,FDown)+max(0.0,-CurvBound)/6.0
+          ! Extremes of the conservative parabola on [-1/2,1/2]. Scale
+          ! deviations, never the mean. Inconsistent curvature grants
+          ! no relaxation. This reduces ringing, but is not strict TVD.
+          DevLo = -0.5*abs(Slope)+Curv/12.0
+          DevHi = 0.5*abs(Slope)+Curv/12.0
+          if(abs(Slope) < 0.5*abs(Curv)) then
+             Xi = -Slope/Curv
+             Dev = Slope*Xi+0.5*Curv*(Xi**2-1.0/12.0)
+             DevLo = min(DevLo,Dev); DevHi = max(DevHi,Dev)
+          end if
+          Limit = 1.0
+          if(DevLo < FLo-F) Limit = min(Limit,(FLo-F)/DevLo)
+          if(DevHi > FHi-F) Limit = min(Limit,(FHi-F)/DevHi)
+          Export_I(i) = min(Distr_C(i,j,k), FScale*max(0.0,min(F, &
+               Mu*(F+Limit*(1.0-Mu)*(0.5*Slope+(1.0-2.0*Mu)*Curv/12.0)))))
+       end do
+       do i=1,nPhi
+          iUp = modulo(i-iSign-1,nPhi)+1
+          ! The neighboring cell receives the same volume-integrated
+          ! amount the donor loses, including across the periodic seam.
+          Delta_C(i,j,k) = Export_I(iUp)*(Mesh%Volume_C(iUp,j,k)/Mesh%Volume_C(i,j,k)) - Export_I(i)
+       end do
+    end do; end do
+  end subroutine try_advance_phi_rings
   !============================================================================
   subroutine check_boundary(Bc_II, nPhi, nTheta)
     real, intent(in) :: Bc_II(:,:)
