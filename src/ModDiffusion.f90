@@ -29,6 +29,8 @@ module SP_ModDiffusion
   public :: read_param, diffuse_distribution, &
        scatter_distribution, set_diffusion_coef
   public :: get_diffusion_face
+  ! Coefficient prepass of the source-first Dperp coupling (SP_ModAdvance)
+  public :: set_dperp_coef
   ! Diffusion in space
   interface diffuse_distribution
      module procedure diffuse_distribution_s   ! Global time step Dt
@@ -610,6 +612,41 @@ contains
     end if
 
   end subroutine set_diffusion_coef
+  !============================================================================
+  subroutine set_dperp_coef(iLine, nX, iShock, BSi_I, DoDiffuseIn)
+    ! Coefficient prepass of the source-first Dperp coupling, for one line:
+    ! DPerp_CB(:,1:nX,iLine) from the existing statements, in the order of
+    ! the line loop of a time step. First set_diffusion_coef (DPerp_CB =
+    ! DPerpRatio*(1-DPerpRatio)*D of the formula); then, with the
+    ! turbulent spectrum and only if the scheme of the run calls
+    ! diffuse_distribution (DoDiffuseIn), the statements of
+    ! diffuse_distribution_c that replace DPerp_CB by the split of the
+    ! turbulent Dxx. The scratch arrays set here (DOuterSi_I, DInnerSi_II,
+    ! CoefLambdaxx_I, CoefLambdaMuMu_II) are set again by the line loop
+    ! before they are used. No MPI.
+
+    use SP_ModTurbulence, ONLY: UseTurbulentSpectrum, set_dxx, Dxx, DPerp_CB
+    use SP_ModPerpDiffusion, ONLY: UseDiffusionPerp, DPerpRatio
+
+    integer, intent(in) :: iLine, nX, iShock
+    real,    intent(in) :: BSi_I(nX)
+    logical, intent(in) :: DoDiffuseIn
+    integer :: iP
+    !--------------------------------------------------------------------------
+    call set_diffusion_coef(iLine, nX, iShock, BSi_I(1:nX))
+    if(.not.(DoDiffuseIn .and. UseTurbulentSpectrum .and. &
+         UseDiffusionPerp)) RETURN
+    ! As diffuse_distribution_c with UseTurbulentSpectrum, UseDiffusionPerp
+    call set_dxx(nX, BSi_I(1:nX))
+    DInnerSi_II(1:nX, 1:nP) = Dxx(nX, BSi_I(1:nX))/ &
+         spread(DOuterSi_I(1:nX), DIM=2, NCOPIES=nP)
+    DInnerSi_II(1:nX, 1:nP) = DInnerSi_II(1:nX, 1:nP)*(1.0-DPerpRatio)
+    do iP = 1, nP
+       DPerp_CB(iP, 1:nX, iLine) = DPerpRatio* &
+            DInnerSi_II(1:nX, iP)*DOuterSi_I(1:nX)
+    end do
+
+  end subroutine set_dperp_coef
   !============================================================================
   subroutine tridiag(n, Lower_I, Main_I, Upper_I, Res_I, W_I)
     ! Solve tri-diagonal system of equations:
