@@ -27,6 +27,7 @@ contains
     ! which is non-conservative, and the diffusion
 
     use SP_ModDiffusion, ONLY: UseDiffusion, diffuse_distribution
+    use SP_ModPerpDiffusion, ONLY: UseDiffusionPerp, apply_perp_source
     use SP_ModBc, ONLY: set_momentum_bc, set_lower_end_bc, LowerEndBc_I, &
          set_upper_end_bc, UpperEndBc_I
     ! INPUTS:
@@ -83,6 +84,10 @@ contains
 
        ! compute diffusion along the field line
        if(UseDiffusion) then
+          ! Source-first Dperp: f = max(0, f + Dt*Rate) after the advection,
+          ! before the end spectra (so a float end spectrum includes it) and
+          ! before the implicit diffusion. Nothing without a prepared source.
+          if(UseDiffusionPerp) call apply_perp_source(iLine, nX, Dt)
           ! first: parallel diffusion
           call set_lower_end_bc(iLine)
           ! set and use BC at the upper end, especially for GCR

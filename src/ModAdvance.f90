@@ -4,9 +4,11 @@
 module SP_ModAdvance
 
   ! The module contains methods for advancing the solution in time
-  use SP_ModDiffusion, ONLY: UseDiffusion, set_diffusion_coef
+  use SP_ModDiffusion, ONLY: UseDiffusion, set_diffusion_coef, &
+       set_dperp_coef
   use SP_ModPerpDiffusion, ONLY: UseDiffusionPerp, &
-       diffuseperp_distribution, Dt_CB
+       diffuseperp_distribution, Dt_CB, UsePerpSourceFirst, &
+       prepare_perp_source, clear_perp_source
   use SP_ModDistribution, ONLY: IsDistNeg
   use SP_ModGrid, ONLY: nLine, Used_B, nVertex_B, &
        State_VIB, MHData_VIB, Rho_, B_, iShock_IB, Shock_, IsMuAvg
@@ -98,8 +100,21 @@ contains
     real    :: DsSi_I(1:nVertexMax-1)
     ! Lagrangian derivatives
     real, dimension(1:nVertexMax) :: dLogRho_I
+    ! Source-first coupling of the perpendicular diffusion in this step
+    logical :: UsePerpSource
     !--------------------------------------------------------------------------
     DtFull = TimeLimit - SPTime
+
+    ! Perpendicular diffusion, source-first: on all processors before the
+    ! line loop, Dperp of the current state on every line (prepass), then
+    ! the mesh source from f before this step (MPI). The sub-steps of the
+    ! line loop add it before their implicit parallel solve.
+    UsePerpSource = UseDiffusion .and. UseDiffusionPerp .and. &
+         UsePerpSourceFirst
+    if(UsePerpSource) then
+       call set_dperp_prepass
+       call prepare_perp_source(DtFull)
+    end if
 
     ! Go line by line and advance the solution
     LINE:do iLine = 1, nLine
@@ -207,10 +222,47 @@ contains
     end do LINE
 
     ! second: perpendicular diffusion
-    if(UseDiffusion .and. UseDiffusionPerp) &
-         call diffuseperp_distribution(IsFirstCall=.true., dtIn=DtFull)
+    if(UsePerpSource) then
+       ! Source-first: added in the sub-steps above; drop it (no second,
+       ! end-of-step update)
+       call clear_perp_source
+    else if(UseDiffusion .and. UseDiffusionPerp) then
+       call diffuseperp_distribution(IsFirstCall=.true., dtIn=DtFull)
+    end if
 
   end subroutine advance
+  !============================================================================
+  subroutine set_dperp_prepass
+    ! Coefficient prepass of the source-first Dperp coupling in advance:
+    ! DPerp_CB of every line in use on this processor from the existing
+    ! coefficient formulas (set_dperp_coef) at the current state, before
+    ! the line loop: not the zero of init on the first step, nor the
+    ! DPerp_CB of the last time step. The state is the one of the last
+    ! progress stage of the line loop: B = State_VIB(B_), the field of the
+    ! current MHD data, and the shock index of that stage
+    ! (iShock_IB(Shock_) with DoTraceShock, else 1); the shock is not
+    ! steepened here (steepen_shock also changes divU_II). The turbulent
+    ! split of Dxx is used if the scheme calls diffuse_distribution: all
+    ! schemes but the focused transport with pitch-angle scattering. No MPI.
+
+    use SP_ModAdvancePoisson, ONLY: UseMuScattering
+
+    integer :: iLine, iEnd, iShock
+    logical :: DoDiffuse
+    !--------------------------------------------------------------------------
+    DoDiffuse = .not.(UsePoissonBracket .and. .not.IsMuAvg .and. &
+         UseMuScattering)
+    do iLine = 1, nLine
+       if(.not.Used_B(iLine)) CYCLE
+       iEnd = nVertex_B(iLine)
+       iShock = 1
+       if(DoTraceShock) iShock = iShock_IB(Shock_, iLine)
+       ! B in SI units along the line, as BSi_I in advance
+       call set_dperp_coef(iLine, iEnd, iShock, State_VIB(B_, 1:iEnd, iLine), &
+            DoDiffuse)
+    end do
+
+  end subroutine set_dperp_prepass
   !============================================================================
   subroutine iterate_steady_state
     ! advance sol. of the diffusive kinetic equation (from Parker Eqn.):

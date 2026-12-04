@@ -947,13 +947,27 @@ TypeDPerp='UseDPerpRatio' reduces the parallel diffusion coefficient to
 (1-DPerpRatio)*DPara and sets DPerp = DPerpRatio times that reduced value,
 i.e. DPerp = DPerpRatio*(1-DPerpRatio)*DPara. The diffusion
 acts on nRPerp spherical shells between RMinPerp and RMaxPerp [Rs], with
-Linear, Exp (geometric) or HalfExp (mean of the two) spacing; a line node
-is updated from the two nearest shell centres (from the first shell below
-the first centre, not at all above the last centre). nThetaPerp x nPhiPerp
+Linear, Exp (geometric) or HalfExp spacing. At each face, HalfExp uses the
+arithmetic mean of the corresponding Linear and Exp face radii; each shell
+centre lies halfway between its two faces. Line nodes between shell centres
+interpolate from the bracketing pair. Nodes from 1.105 Rs (RMinGhostPerp)
+through the first centre use the first shell; nodes below 1.105 Rs or above
+the last centre receive no perpendicular update. nThetaPerp x nPhiPerp
 is the size of the uniform latitude-longitude grid on each shell used by
 the 'numerical' solver (an odd nThetaPerp is increased by 1). If nRPerp is less
 than the number of processors, it is set to the number of processors.
 DoTestDPerp prints test information at every perpendicular diffusion step.
+
+In time-accurate runs the perpendicular diffusion is coupled source-first.
+At the start of each time step one perpendicular step on the grid, computed
+from the distribution at the start of the step, gives a signed source rate
+S on the line nodes. In every line substep, after the advection and before
+the implicit parallel diffusion, f = max(0, f + dt*S) is applied with the
+substep dt, so the increments add up to one time step of the source. In the
+steady state and in the test drivers the perpendicular step is still
+applied after the line update; the same holds for time-accurate runs if
+UsePerpSourceFirst is set to .false. in ModDiffusionPerp. If the
+perpendicular step fails, all processors skip the source for that step.
 </command>
   
 </commandgroup>

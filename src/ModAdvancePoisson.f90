@@ -13,7 +13,7 @@ module SP_ModAdvancePoisson
   use SP_ModDistribution, ONLY: VolumeP_I, Momentum3_F, &
        Distribution_CB, IsDistNeg, check_dist_neg, dLogP
   use SP_ModDiffusion, ONLY: UseDiffusion, diffuse_distribution
-  use SP_ModPerpDiffusion, ONLY: UseDiffusionPerp, Dt_CB
+  use SP_ModPerpDiffusion, ONLY: UseDiffusionPerp, Dt_CB, apply_perp_source
   use ModUtilities, ONLY: CON_stop
   use ModPoissonBracket, ONLY: explicit
 
@@ -166,6 +166,11 @@ contains
        ! Check if the VDF includes negative values
        call check_dist_neg(NameSub, 1, nX, iLine)
        if(IsDistNeg) RETURN
+
+       ! Source-first Dperp: f = max(0, f + Dt*Rate) with the accepted Dt
+       ! (after explicit), before the implicit diffusion; the end spectra
+       ! in VDF_G are not changed. Nothing without a prepared source.
+       if(UseDiffusionPerp) call apply_perp_source(iLine, nX, Dt)
 
        ! Diffuse the distribution function
        if(UseDiffusion) then
@@ -487,6 +492,12 @@ contains
        ! Check if the VDF includes negative values after scattering
        call check_dist_neg(NameSub, 1, nX, iLine)
        if(IsDistNeg) RETURN
+
+       ! Source-first Dperp: f = max(0, f + Dt*Rate) with the accepted Dt
+       ! (after advance_poisson_focused), before the implicit scattering
+       ! (scattering-only branch) or diffusion; the end spectra in VDF_G
+       ! are not changed. Nothing without a prepared source.
+       if(UseDiffusionPerp) call apply_perp_source(iLine, nX, Dt)
 
        ! For pitch angle scattering
        if(UseMuScattering) then
