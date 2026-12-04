@@ -101,6 +101,17 @@ module SP_ModPerpDiffusion
   !  | unchanged |    shell 1    |   linear in r between shells    | unchanged
   !  +-----------+---------------+--------------+------ ... -------+-----> r
   !        RMinGhostPerp     RPerp_C(1)     RPerp_C(2)      RPerp_C(nRPerp)
+  !
+  ! Source-first coupling (time-accurate run, SP_ModAdvance::advance):
+  ! prepare_perp_source(DtFull), once per time step before the line loop,
+  ! does Steps 1-4 and 6 above from the f before the step, keeps the
+  ! signed source (no gain/loss split) and returns it to the line nodes
+  ! with the radial rules of Step 7 (Distribution_CB is not changed);
+  ! apply_perp_source(iLine, nX, Dt) adds it in each accepted sub-step of
+  ! the line loop, before the implicit parallel solve, as
+  ! f = max(0, f + Dt*Rate); clear_perp_source drops it after the loop.
+  ! diffuseperp_distribution (above) is unchanged and is still used by
+  ! the steady state, the tests, and if UsePerpSourceFirst is false.
   use ModMpi
   use ModNumConst, ONLY: cPi, cTwoPi, cTiny
   use ModUtilities, ONLY: CON_stop
@@ -126,6 +137,8 @@ module SP_ModPerpDiffusion
   ! uniform grid, and a grid change back to the line nodes)
   public :: interp_distr_intersect, interp_distr_uniform, &
        apply_source_linenode
+  ! Source-first coupling of the time-accurate run (see above)
+  public :: prepare_perp_source, apply_perp_source, clear_perp_source
   ! Diffusion in space
   interface diffuseperp_distribution
      ! Global time step Dt
@@ -165,6 +178,22 @@ module SP_ModPerpDiffusion
   ! TEST_PERPDIFF/pos prototype (positivity-preserving line coupling):
   ! a grid node with f at or below DistrTiny gets no relative loss rate
   real, parameter :: DistrTiny = tiny(1.0)
+
+  ! Source-first coupling: SP_ModAdvance::advance uses it if UseDiffusion,
+  ! UseDiffusionPerp and UsePerpSourceFirst are all true; with
+  ! UsePerpSourceFirst = .false. it calls diffuseperp_distribution after
+  ! the line loop, as before
+  logical, public :: UsePerpSourceFirst = .true.
+  ! True from a successful prepare_perp_source to clear_perp_source
+  logical, public, protected :: IsPerpSourceReady = .false.
+  ! Signed rate df/dt of Dperp (from the mu-averaged f, so the same for
+  ! every mu) at the active nodes of the lines of this processor, packed:
+  ! RatePerp_II(:,i) is at node iNodePerp_I(i) of line iLine for
+  ! i = iPerpStart_B(iLine) to iPerpStart_B(iLine+1)-1. nVertexPerp_B is
+  ! nVertex_B at prepare time (0 for a line not in use), nLinePerp is nLine
+  real,    allocatable :: RatePerp_II(:,:)
+  integer, allocatable :: iNodePerp_I(:), iPerpStart_B(:), nVertexPerp_B(:)
+  integer :: nLinePerp = 0
 contains
   !============================================================================
   subroutine read_param(NameCommand)
@@ -1155,6 +1184,285 @@ contains
             nCount_I(2), ' nUnusedLine=', nCount_I(3)
     end if
   end subroutine interp_source_linenode
+  !============================================================================
+  subroutine prepare_perp_source(DtFull)
+    ! Source-first coupling of Dperp in the time-accurate run, once per
+    ! time step DtFull, before the line loop: the signed mesh source of
+    ! Dperp from the current f on the lines (Distribution_CB, which is NOT
+    ! changed) and the current DPerp_CB (set by the caller), returned to
+    ! the line nodes and kept for the time step. The steps and routines of
+    ! diffuseperp_distribution, with the same grid and interpolations:
+    !   Step 1: interp_distr_intersect (f, Dperp at the intersections)
+    !   Step 2: interp_dperp_uniform (Dperp at the cell centers)
+    !   Step 3: interp_distr_uniform (mu-averaged f at the cell centers)
+    !   Step 4: solver_fvm_diffuse3d, time-accurate over DtFull; its
+    !           source_4D = (change of the mesh f over DtFull)/DtFull is
+    !           the signed source, not split into gain and loss
+    !   Step 6: interp_source_intersect (to all intersections)
+    !   Step 7: set_source_linenode (the radial rules of
+    !           interp_source_linenode, to the nodes of this processor)
+    ! apply_perp_source adds the rate in each accepted sub-step of the line
+    ! loop; clear_perp_source drops it after the loop.
+    ! Collective (MPI): call it on all processors, also with nLine = 0,
+    ! and never inside the line loop. It starts with clear_perp_source, so
+    ! no rate of an earlier time step is kept. A failure on any processor
+    ! (MPI error code, non-finite rate) leaves no source on all processors
+    ! for this time step (as diffuseperp_distribution returns without an
+    ! update when interpolate_trmesh fails).
+
+    real, intent(in) :: DtFull
+
+    ! Shells of this processor
+    integer :: iRStart, iREnd
+    ! Mu-averaged f, the source and Dperp on the uniform grid
+    real, allocatable :: DistrPerp_4D(:,:,:,:), source_4D(:,:,:,:), &
+         DPerp_4D(:,:,:,:)
+    ! The source on the shells of this processor, and at the intersections
+    ! of all lines (RateCopy_IV: the second rate of interp_source_intersect)
+    real, allocatable :: Rate_4D(:,:,:,:), Rate_IV(:,:,:), RateCopy_IV(:,:,:)
+    ! Failure on this processor, and on any processor (0 or 1)
+    logical :: IsFailed
+    integer :: iFailed
+    ! DoTestDPerp: number of active nodes, -(min rate) and max rate
+    integer :: nNodeActive
+    real :: RateMinMax_I(2)
+    character(len=*), parameter:: NameSub = 'prepare_perp_source'
+    !--------------------------------------------------------------------------
+    ! No rate of an earlier time step
+    call clear_perp_source
+    ! The same on all processors, so no MPI call is skipped on one only
+    if(.not.UseDiffusionPerp .or. DtFull <= 0.0) RETURN
+
+    iRStart = iRPerpStart_I(iProc)
+    iREnd   = iRPerpEnd_I(iProc)
+    allocate(DistrPerp_4D(0:nP+1,nPhiPerp,nThetaPerp,nRPerp), &
+         source_4D(0:nP+1,nPhiPerp,nThetaPerp,nRPerp), &
+         DPerp_4D(nP,nPhiPerp,nThetaPerp,nRPerp))
+    DistrPerp_4D = 0.0; source_4D = 0.0; DPerp_4D = 0.0
+    ! A failed step does not RETURN here: all processors make the same
+    ! MPI calls, and agree on the failure at the end
+    IsFailed = .false.
+
+    ! Step 1: field lines => intersection points on the shells
+    call interp_distr_intersect
+    ! Step 2: Dperp at the cell centers
+    call interp_dperp_uniform(DPerp_4D)
+    IsFailed = IsFailed .or. iError /= 0
+    ! Step 3: mu-averaged f at the cell centers
+    call interp_distr_uniform(DistrPerp_4D)
+    IsFailed = IsFailed .or. iError /= 0
+    ! Step 4: time-accurate FVM solve over DtFull on the shells of this
+    ! processor (stable sub-steps); source_4D = averaged df/dt, signed
+    call solver_fvm_diffuse3d(DPerp_4D, iRStart, iREnd, .false., DtFull, &
+         DistrPerp_4D(:,:,:,iRStart:iREnd), source_4D(:,:,:,iRStart:iREnd))
+    IsFailed = IsFailed .or. iError /= 0
+
+    ! Step 6: the source of the shells of this processor to the
+    ! intersections of all lines (each shell from its owner). The same
+    ! rate is passed for both rates of interp_source_intersect.
+    allocate(Rate_4D(nP,nPhiPerp,nThetaPerp,iRStart:iREnd))
+    Rate_4D = source_4D(1:nP,:,:,iRStart:iREnd)
+    deallocate(DistrPerp_4D, source_4D, DPerp_4D)
+    allocate(Rate_IV(nP,nLineAll,nRPerp), RateCopy_IV(nP,nLineAll,nRPerp))
+    call interp_source_intersect(Rate_4D, Rate_4D, Rate_IV, RateCopy_IV)
+    IsFailed = IsFailed .or. iError /= 0
+    deallocate(Rate_4D, RateCopy_IV)
+
+    ! Step 7: the rate at the active nodes of the lines of this processor
+    call set_source_linenode(Rate_IV)
+    deallocate(Rate_IV)
+    ! Finite rates only (also false for NaN)
+    IsFailed = IsFailed .or. .not.all(abs(RatePerp_II) <= huge(1.0))
+
+    ! All processors keep the source, or none
+    iFailed = 0
+    if(IsFailed) iFailed = 1
+    if(nProc > 1) call MPI_ALLREDUCE(MPI_IN_PLACE, iFailed, 1, &
+         MPI_INTEGER, MPI_MAX, iComm, iError)
+    if(iFailed /= 0) then
+       if(iProc == 0) write(*,*) NameSub// &
+            ': failed, no perpendicular diffusion in this time step'
+       call clear_perp_source
+       RETURN
+    end if
+    IsPerpSourceReady = .true.
+
+    if(DoTestDPerp) then
+       ! Active nodes and the range of the rate over all processors
+       nNodeActive = size(iNodePerp_I)
+       RateMinMax_I = -huge(1.0)
+       if(nNodeActive > 0) RateMinMax_I = &
+            [-minval(RatePerp_II), maxval(RatePerp_II)]
+       if(nProc > 1) then
+          call MPI_ALLREDUCE(MPI_IN_PLACE, nNodeActive, 1, MPI_INTEGER, &
+               MPI_SUM, iComm, iError)
+          call MPI_ALLREDUCE(MPI_IN_PLACE, RateMinMax_I, 2, MPI_REAL, &
+               MPI_MAX, iComm, iError)
+       end if
+       if(iProc == 0) write(*,*) 'DPerp source-first: active nodes=', &
+            nNodeActive, ' min rate=', -RateMinMax_I(1), &
+            ' max rate=', RateMinMax_I(2)
+    end if
+
+  end subroutine prepare_perp_source
+  !============================================================================
+  subroutine interp_dperp_uniform(DPerp_4D)
+    ! Step 2 of prepare_perp_source, with the calls of Step 2 of
+    ! diffuseperp_distribution: on rank 0, for each shell, the triangulation
+    ! of the intersections of Step 1 with their Dperp (pole values fixed)
+    ! and Dperp at each cell center; then broadcast from rank 0
+
+    use SP_ModTriangulate, ONLY: build_trmesh, interpolate_trmesh
+
+    real, intent(out) :: DPerp_4D(nP, nPhiPerp, nThetaPerp, nRPerp)
+    integer :: iRPerp, iThetaPerp, iPhiPerp
+    !--------------------------------------------------------------------------
+    DPerp_4D = 0.0
+    if(iProc == 0) then
+       do iRPerp = 1, nRPerp
+          call build_trmesh(iRPerp, IsIncludeDPerpIn=.true.)
+          do iThetaPerp = 1, nThetaPerp
+             do iPhiPerp = 1, nPhiPerp
+                call interpolate_trmesh(XyzPerp_CB(:,             &
+                     iPhiPerp,iThetaPerp,iRPerp)*Si2Io_V(UnitX_), &
+                     iRIn = iRPerp, DPerp_I =                     &
+                     DPerp_4D(:,iPhiPerp,iThetaPerp,iRPerp))
+             end do
+          end do
+       end do
+    end if
+    if(nProc > 1) call MPI_BCAST(DPerp_4D, nP*nPhiPerp*nThetaPerp*nRPerp, &
+         MPI_REAL, 0, iComm, iError)
+
+  end subroutine interp_dperp_uniform
+  !============================================================================
+  subroutine set_source_linenode(Rate_IV)
+    ! Step 7 of prepare_perp_source: the signed rate at the intersections
+    ! of all lines with the shells (Rate_IV) to the nodes of the lines of
+    ! this processor, with the radial rules of interp_source_linenode: a
+    ! node below RMinGhostPerp or above RPerp_C(nRPerp) is not active (no
+    ! source); an active node up to RPerp_C(1) takes the rate of shell 1,
+    ! any other is linear in r between the 2 shells around it. Only the
+    ! active nodes of the lines in use are kept (RatePerp_II).
+
+    use SP_ModGrid, ONLY: Used_B, nVertex_B, iLineAll0
+
+    real, intent(in) :: Rate_IV(nP, nLineAll, nRPerp)
+    integer :: iLine, iLineAll, iX, iPoint, iNode
+    real :: rNode, r1, r2, Weight
+    !--------------------------------------------------------------------------
+    nLinePerp = nLine
+    allocate(iPerpStart_B(nLine+1), nVertexPerp_B(nLine))
+    ! Count the active nodes of each line in use
+    iNode = 0
+    do iLine = 1, nLine
+       iPerpStart_B(iLine) = iNode + 1
+       nVertexPerp_B(iLine) = 0
+       if(.not.Used_B(iLine)) CYCLE
+       nVertexPerp_B(iLine) = nVertex_B(iLine)
+       do iX = 1, nVertex_B(iLine)
+          if(is_active_node(iX, iLine)) iNode = iNode + 1
+       end do
+    end do
+    iPerpStart_B(nLine+1) = iNode + 1
+    allocate(iNodePerp_I(iNode), RatePerp_II(nP,iNode))
+
+    ! The rate at each active node, as Gain_I in interp_source_linenode
+    iNode = 0
+    do iLine = 1, nLine
+       if(.not.Used_B(iLine)) CYCLE
+       iLineAll = iLine + iLineAll0
+       do iX = 1, nVertex_B(iLine)
+          if(.not.is_active_node(iX, iLine)) CYCLE
+          iNode = iNode + 1
+          iNodePerp_I(iNode) = iX
+          rNode = State_VIB(R_, iX, iLine)*Io2Si_V(UnitX_)
+          if(rNode <= RPerp_C(1)) then
+             ! rNode is at or below the first shell centre: use shell 1
+             RatePerp_II(:,iNode) = Rate_IV(:, iLineAll, 1)
+          else
+             ! RPerp_C(iPoint) < rNode <= RPerp_C(iPoint+1)
+             iPoint = count(RPerp_C(1:nRPerp) < rNode)
+             r1 = RPerp_C(iPoint)
+             r2 = RPerp_C(iPoint+1)
+             ! Linear interpolation between r1 and r2, weight in [0,1]
+             Weight = min(max((rNode - r1)/(r2 - r1), 0.0), 1.0)
+             RatePerp_II(:,iNode) = &
+                  (1.0 - Weight)*Rate_IV(:, iLineAll, iPoint) &
+                  + Weight*Rate_IV(:, iLineAll, iPoint+1)
+          end if
+       end do
+    end do
+
+  contains
+    !==========================================================================
+    logical function is_active_node(iX, iLine)
+      ! Not one of the 2 unchanged nodes of interp_source_linenode
+      integer, intent(in) :: iX, iLine
+      real :: rNode
+      !------------------------------------------------------------------------
+      rNode = State_VIB(R_, iX, iLine)*Io2Si_V(UnitX_)
+      is_active_node = .not.(rNode > RPerp_C(nRPerp) .or. &
+           rNode < RMinGhostPerp*Io2Si_V(UnitX_))
+    end function is_active_node
+    !==========================================================================
+  end subroutine set_source_linenode
+  !============================================================================
+  subroutine apply_perp_source(iLine, nX, Dt)
+    ! Source-first coupling of Dperp: in an accepted sub-step Dt of the
+    ! line iLine (nX nodes) in the line loop, after the advection and
+    ! before the implicit parallel solve, add the rate of
+    ! prepare_perp_source at the active nodes, physical momenta and every
+    ! mu, once:
+    !     f = max(0, f + Dt*Rate)
+    ! The momentum ghost cells, the inactive nodes and any other array
+    ! (halos, end spectra) are not changed. No MPI. Nothing is done without
+    ! a prepared source, on a line not in use, or for Dt <= 0.
+
+    use SP_ModGrid, ONLY: Used_B
+
+    integer, intent(in) :: iLine, nX
+    real,    intent(in) :: Dt
+    integer :: iNode, iX, iMu
+    character(len=100) :: String
+    character(len=*), parameter:: NameSub = 'apply_perp_source'
+    !--------------------------------------------------------------------------
+    if(.not.IsPerpSourceReady) RETURN
+    if(iLine < 1 .or. iLine > nLinePerp)then
+       write(String,'(a,i0,a,i0)') ': iLine=', iLine, &
+            ' is not in 1..nLine of prepare_perp_source, nLine=', nLinePerp
+       call CON_stop(NameSub//trim(String))
+    end if
+    if(.not.Used_B(iLine) .or. Dt <= 0.0) RETURN
+    if(nX /= nVertexPerp_B(iLine))then
+       ! Stale rate: the line has changed since prepare_perp_source
+       write(String,'(a,i0,a,i0,a,i0)') ': iLine=', iLine, ' nX=', nX, &
+            ' but nVertex_B at prepare_perp_source=', nVertexPerp_B(iLine)
+       call CON_stop(NameSub//trim(String))
+    end if
+    do iNode = iPerpStart_B(iLine), iPerpStart_B(iLine+1) - 1
+       iX = iNodePerp_I(iNode)
+       do iMu = 1, nMu
+          Distribution_CB(1:nP, iMu, iX, iLine) = max(0.0, &
+               Distribution_CB(1:nP, iMu, iX, iLine) &
+               + Dt*RatePerp_II(:,iNode))
+       end do
+    end do
+
+  end subroutine apply_perp_source
+  !============================================================================
+  subroutine clear_perp_source
+    ! Drop the rate of prepare_perp_source (after the line loop of the time
+    ! step): apply_perp_source does nothing until the next prepare. No MPI.
+    !--------------------------------------------------------------------------
+    IsPerpSourceReady = .false.
+    nLinePerp = 0
+    if(allocated(RatePerp_II))   deallocate(RatePerp_II)
+    if(allocated(iNodePerp_I))   deallocate(iNodePerp_I)
+    if(allocated(iPerpStart_B))  deallocate(iPerpStart_B)
+    if(allocated(nVertexPerp_B)) deallocate(nVertexPerp_B)
+
+  end subroutine clear_perp_source
   !============================================================================
 end module SP_ModPerpDiffusion
 !==============================================================================
