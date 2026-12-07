@@ -897,6 +897,35 @@ after a restart the window is off until the next detection.
 The default is UseShockGuard false.
 </command>
 
+<command name="SHOCKRAMP">
+  <parameter name="UseShockRamp" type="logical" default="F" />
+  <if expr="$UseShockRamp">
+    <parameter name="RampWidthMax" type="real" min="0.0" default="5.0" />
+    <parameter name="RampLevel" type="real" min="0.0" max="0.5" default="0.1" />
+  </if>
+
+#SHOCKRAMP
+T			UseShockRamp
+5.0			RampWidthMax [Rsun]
+0.1			RampLevel
+
+If UseShockRamp is true, the band over which the compression is gathered
+and concentrated at the shock vertex is not +-nShockWidth vertices but the
+ramp of the compression itself: the contiguous vertices around the shock
+whose compression per step exceeds RampLevel times its peak near the shock,
+each side limited to RampWidthMax. Inside that band all compression is
+counted (dLogRhoThreshold is not subtracted) and the band is nullified
+before the jump is applied at the shock vertex. The sharpening of the
+magnetic field magnitude uses the same band.
+
+This makes the steepening independent of the vertex spacing along the
+field line, i.e. of the MHD cell size: near the Sun, where the vertices
+are much closer than the width of the MHD shock, +-nShockWidth vertices
+cover only part of the compression.
+
+The default is UseShockRamp false.
+</command>
+
 <command name="DIFFUSIONPARA">
   <parameter name="UseBtotal" type="logical" default="F" />
   <parameter name="TypeMhdDiffusion" type="string" default="sokolov2004" />

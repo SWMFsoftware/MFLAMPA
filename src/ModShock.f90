@@ -54,6 +54,14 @@ module SP_ModShock
   real,    public :: TimeReleaseGuard  = 3600.0  ! [s]
   ! Time of the last shock found on each line (not saved in the restart)
   real, allocatable :: TimeShockLast_B(:)
+  ! Ramp-based steepening band (#SHOCKRAMP): the band over which the
+  ! compression is gathered and put on the shock vertex is the ramp of the
+  ! compression itself (see get_ramp_extent) instead of +-nShockWidth
+  ! vertices, so that it does not depend on the vertex spacing, i.e. on the
+  ! MHD cell size along the line.
+  logical, public :: UseShockRamp = .false.
+  real,    public :: RampWidthMax = 5.0    ! [Rsun] largest length, each side
+  real,    public :: RampLevel    = 0.1    ! fraction of the peak at the edges
 
   ! Parameters for the shock coordinates
   integer, public, parameter :: nShockVar = 18, &
@@ -148,6 +156,12 @@ contains
           call read_var('DuMinGuard', DuMinGuard)
           call read_var('WindowGuard', WindowGuard)
           call read_var('TimeReleaseGuard', TimeReleaseGuard)
+       end if
+    case('#SHOCKRAMP')
+       call read_var('UseShockRamp', UseShockRamp)
+       if(UseShockRamp)then
+          call read_var('RampWidthMax', RampWidthMax)
+          call read_var('RampLevel',    RampLevel)
        end if
     case default
        call CON_stop(NameSub//': Unknown command '//NameCommand)
@@ -446,8 +460,10 @@ contains
     real, optional, intent(inout) :: dLogRhoIn_I(nX) ! for time-accurate run
     ! Local VARs
     real :: DsSi_I(1:nX-1), dLogRho_I(nX)
-    real :: dLogRhoExcess_I(iShock-nShockWidth:iShock+nShockWidth-1)
+    real, allocatable :: dLogRhoExcess_I(:)
     real :: dLogRhoExcessSum
+    ! Band of the steepening: iLo (downstream) to iHi (upstream)
+    integer :: iLo, iHi
     !--------------------------------------------------------------------------
     DsSi_I(1:nX-1) = State_VIB(D_, 1:nX-1, iLine)*Io2Si_V(UnitX_)
     ! get dLogRho_I if given; otherwise = -divU
@@ -458,32 +474,50 @@ contains
        dLogRho_I = -divU_II(1:nX, iLine)
     end if
 
-    ! find the excess of dLogRho within the shock compared
-    ! to background averaged over length
-    dLogRhoExcess_I = max(0.5*( &
-         dLogRho_I(iShock-nShockWidth:iShock+nShockWidth-1) + &
-         dLogRho_I(iShock-nShockWidth+1:iShock+nShockWidth)) - &
-         dLogRhoThreshold, 0.0)
-    ! a jump (dLogRhoExcess>0) in velocity accross the shock wave * \Delta t
-    dLogRhoExcessSum = sum(dLogRhoExcess_I* &
-         DsSi_I(iShock-nShockWidth:iShock+nShockWidth-1))
+    ! band bounds: fixed vertex count (default) or the compression ramp
+    iLo = iShock - nShockWidth
+    iHi = iShock + nShockWidth
+    if(UseShockRamp) call get_ramp_extent(iLine, nX, iShock, dLogRho_I, &
+         iLo, iHi)
+    allocate(dLogRhoExcess_I(iLo:iHi-1))
 
-    ! check for zero excess
-    if(abs(dLogRhoExcessSum) <= cTiny) RETURN
-    ! nullify excess within the smoothed shock
-    dLogRho_I(iShock-nShockWidth:iShock+nShockWidth) = min( &
-         dLogRhoThreshold, dLogRho_I(iShock-nShockWidth:iShock+nShockWidth))
-    ! ... and concentrate it at the shock front, applying the whole jump
-    ! in the velocity at a single grid point
-    dLogRho_I(iShock) = dLogRhoThreshold + &
-         dLogRhoExcessSum/DsSi_I(iShock)
+    if(UseShockRamp) then
+       ! the band is the ramp: count all of its compression, no threshold
+       dLogRhoExcess_I = max(0.5*( &
+            dLogRho_I(iLo:iHi-1) + dLogRho_I(iLo+1:iHi)), 0.0)
+       ! a jump in velocity accross the shock wave * \Delta t
+       dLogRhoExcessSum = sum(dLogRhoExcess_I*DsSi_I(iLo:iHi-1))
+
+       ! check for zero excess
+       if(abs(dLogRhoExcessSum) <= cTiny) RETURN
+       ! nullify the compression within the ramp
+       dLogRho_I(iLo:iHi) = min(0.0, dLogRho_I(iLo:iHi))
+       ! ... and concentrate it at the shock front, applying the whole jump
+       ! in the velocity at a single grid point
+       dLogRho_I(iShock) = dLogRhoExcessSum/DsSi_I(iShock)
+    else
+       ! find the excess of dLogRho within the shock compared
+       ! to background averaged over length
+       dLogRhoExcess_I = max(0.5*( &
+            dLogRho_I(iLo:iHi-1) + dLogRho_I(iLo+1:iHi)) - &
+            dLogRhoThreshold, 0.0)
+       ! a jump (dLogRhoExcess>0) in velocity accross the shock wave * \Delta t
+       dLogRhoExcessSum = sum(dLogRhoExcess_I*DsSi_I(iLo:iHi-1))
+
+       ! check for zero excess
+       if(abs(dLogRhoExcessSum) <= cTiny) RETURN
+       ! nullify excess within the smoothed shock
+       dLogRho_I(iLo:iHi) = min(dLogRhoThreshold, dLogRho_I(iLo:iHi))
+       ! ... and concentrate it at the shock front, applying the whole jump
+       ! in the velocity at a single grid point
+       dLogRho_I(iShock) = dLogRhoThreshold + &
+            dLogRhoExcessSum/DsSi_I(iShock)
+    end if
     ! also, sharpen the magnetic field magnitude
     ! post shock part
-    BSi_I(iShock-nShockWidth+1:iShock+1) = &
-         maxval(BSi_I(iShock+1-nShockWidth:iShock+1))
+    BSi_I(iLo+1:iShock+1) = maxval(BSi_I(iLo+1:iShock+1))
     ! pre shock part
-    BSi_I(iShock+1:iShock+nShockWidth  ) = &
-         minval(BSi_I(iShock+1:iShock+nShockWidth))
+    BSi_I(iShock+1:iHi  ) = minval(BSi_I(iShock+1:iHi))
 
     ! update dLogRhoIn (if given) and divU
     if(present(dLogRhoIn_I)) then
@@ -495,6 +529,48 @@ contains
     end if
 
   end subroutine steepen_shock
+  !============================================================================
+  subroutine get_ramp_extent(iLine, nX, iShock, dLogRho_I, iLo, iHi)
+
+    ! Band of the shock ramp from the per-step compression profile:
+    ! the contiguous vertices around the shock whose compression exceeds
+    ! RampLevel times its peak near the shock, each side limited to
+    ! RampWidthMax [Rsun]. Independent of the vertex spacing, i.e. of the
+    ! MHD cell size along the line.
+    use SP_ModGrid, ONLY: D_
+
+    integer, intent(in)  :: iLine, nX, iShock
+    real,    intent(in)  :: dLogRho_I(nX)
+    integer, intent(out) :: iLo, iHi
+    ! Local VARs
+    integer :: i
+    real    :: Peak, Level, Length
+    !--------------------------------------------------------------------------
+    iLo = iShock - nShockWidth
+    iHi = iShock + nShockWidth
+    Peak = maxval(dLogRho_I(max(2,iShock-nShockWidth): &
+         min(nX-1,iShock+nShockWidth)))
+    if(Peak <= 0.0) RETURN
+    Level = RampLevel*Peak
+    ! downstream edge (index decreasing)
+    iLo = iShock; Length = 0.0
+    do i = iShock-1, 2, -1
+       Length = Length + State_VIB(D_, i, iLine)
+       if(dLogRho_I(i) <= Level .or. Length > RampWidthMax) EXIT
+       iLo = i
+    end do
+    ! upstream edge (index increasing)
+    iHi = iShock; Length = 0.0
+    do i = iShock+1, nX-1
+       Length = Length + State_VIB(D_, i-1, iLine)
+       if(dLogRho_I(i) <= Level .or. Length > RampWidthMax) EXIT
+       iHi = i
+    end do
+    ! keep the shock vertex strictly inside the band
+    iLo = max(min(iLo, iShock-1), 2)
+    iHi = min(max(iHi, iShock+1), nX-1)
+
+  end subroutine get_ramp_extent
   !============================================================================
   subroutine get_shock_skeleton
 
