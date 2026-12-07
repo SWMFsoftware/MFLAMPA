@@ -62,6 +62,15 @@ module SP_ModShock
   logical, public :: UseShockRamp = .false.
   real,    public :: RampWidthMax = 5.0    ! [Rsun] largest length, each side
   real,    public :: RampLevel    = 0.1    ! fraction of the peak at the edges
+  ! Limit of the jump applied at the shock vertex (#SHOCKJUMPLIMIT).
+  ! The compression gathered over the band is the velocity jump across
+  ! the shock times the progress step, and the shock crosses one mesh
+  ! (DsSi at the shock vertex) of upstream plasma per progress step, so the
+  ! jump of a shock of compression ratio r cannot exceed (1 - 1/r)*DsSi.
+  ! Whatever the band holds beyond that limit is left in place as gradual
+  ! compression instead of being put on the shock.
+  logical, public :: UseShockJumpLimit = .false.
+  real,    public :: CompMax = 4.0         ! largest compression ratio
 
   ! Parameters for the shock coordinates
   integer, public, parameter :: nShockVar = 18, &
@@ -163,6 +172,9 @@ contains
           call read_var('RampWidthMax', RampWidthMax)
           call read_var('RampLevel',    RampLevel)
        end if
+    case('#SHOCKJUMPLIMIT')
+       call read_var('UseShockJumpLimit', UseShockJumpLimit)
+       if(UseShockJumpLimit) call read_var('CompMax', CompMax)
     case default
        call CON_stop(NameSub//': Unknown command '//NameCommand)
     end select
@@ -464,6 +476,11 @@ contains
     real :: dLogRhoExcessSum
     ! Band of the steepening: iLo (downstream) to iHi (upstream)
     integer :: iLo, iHi
+    ! Limit of the jump (#SHOCKJUMPLIMIT), the fraction of the band's
+    ! compression that is moved onto the shock vertex when the limit is
+    ! exceeded, and the compression of the shock vertex itself before
+    real :: JumpMax, FracToShock, ExcessAtShock
+    logical :: IsLimited
     !--------------------------------------------------------------------------
     DsSi_I(1:nX-1) = State_VIB(D_, 1:nX-1, iLine)*Io2Si_V(UnitX_)
     ! get dLogRho_I if given; otherwise = -divU
@@ -490,11 +507,30 @@ contains
 
        ! check for zero excess
        if(abs(dLogRhoExcessSum) <= cTiny) RETURN
-       ! nullify the compression within the ramp
-       dLogRho_I(iLo:iHi) = min(0.0, dLogRho_I(iLo:iHi))
-       ! ... and concentrate it at the shock front, applying the whole jump
-       ! in the velocity at a single grid point
-       dLogRho_I(iShock) = dLogRhoExcessSum/DsSi_I(iShock)
+       ! the jump of a shock of compression ratio CompMax that crosses
+       ! one mesh of upstream plasma per progress step
+       IsLimited = .false.
+       if(UseShockJumpLimit)then
+          JumpMax = (1.0 - 1.0/CompMax)*DsSi_I(iShock)
+          IsLimited = dLogRhoExcessSum > JumpMax
+       end if
+       if(IsLimited)then
+          FracToShock = JumpMax/dLogRhoExcessSum
+          ! nullify the compression within the ramp, except for the part
+          ! beyond the limit: that part stays in place
+          ExcessAtShock = max(dLogRho_I(iShock), 0.0)
+          dLogRho_I(iLo:iHi) = min(0.0, dLogRho_I(iLo:iHi)) + &
+               (1.0 - FracToShock)*max(dLogRho_I(iLo:iHi), 0.0)
+          ! ... and concentrate the limited jump at the shock front
+          dLogRho_I(iShock) = (1.0 - FracToShock)*ExcessAtShock + &
+               JumpMax/DsSi_I(iShock)
+       else
+          ! nullify the compression within the ramp
+          dLogRho_I(iLo:iHi) = min(0.0, dLogRho_I(iLo:iHi))
+          ! ... and concentrate it at the shock front, applying the whole
+          ! jump in the velocity at a single grid point
+          dLogRho_I(iShock) = dLogRhoExcessSum/DsSi_I(iShock)
+       end if
     else
        ! find the excess of dLogRho within the shock compared
        ! to background averaged over length
@@ -506,12 +542,32 @@ contains
 
        ! check for zero excess
        if(abs(dLogRhoExcessSum) <= cTiny) RETURN
-       ! nullify excess within the smoothed shock
-       dLogRho_I(iLo:iHi) = min(dLogRhoThreshold, dLogRho_I(iLo:iHi))
-       ! ... and concentrate it at the shock front, applying the whole jump
-       ! in the velocity at a single grid point
-       dLogRho_I(iShock) = dLogRhoThreshold + &
-            dLogRhoExcessSum/DsSi_I(iShock)
+       ! the jump of a shock of compression ratio CompMax that crosses
+       ! one mesh of upstream plasma per progress step
+       IsLimited = .false.
+       if(UseShockJumpLimit)then
+          JumpMax = (1.0 - 1.0/CompMax)*DsSi_I(iShock)
+          IsLimited = dLogRhoExcessSum > JumpMax
+       end if
+       if(IsLimited)then
+          FracToShock = JumpMax/dLogRhoExcessSum
+          ! nullify the excess within the smoothed shock, except for the
+          ! part beyond the limit: that part stays in place
+          ExcessAtShock = max(dLogRho_I(iShock) - dLogRhoThreshold, 0.0)
+          dLogRho_I(iLo:iHi) = min(dLogRhoThreshold, dLogRho_I(iLo:iHi)) + &
+               (1.0 - FracToShock)* &
+               max(dLogRho_I(iLo:iHi) - dLogRhoThreshold, 0.0)
+          ! ... and concentrate the limited jump at the shock front
+          dLogRho_I(iShock) = dLogRhoThreshold + &
+               (1.0 - FracToShock)*ExcessAtShock + JumpMax/DsSi_I(iShock)
+       else
+          ! nullify excess within the smoothed shock
+          dLogRho_I(iLo:iHi) = min(dLogRhoThreshold, dLogRho_I(iLo:iHi))
+          ! ... and concentrate it at the shock front, applying the whole
+          ! jump in the velocity at a single grid point
+          dLogRho_I(iShock) = dLogRhoThreshold + &
+               dLogRhoExcessSum/DsSi_I(iShock)
+       end if
     end if
     ! also, sharpen the magnetic field magnitude
     ! post shock part

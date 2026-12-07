@@ -926,6 +926,32 @@ cover only part of the compression.
 The default is UseShockRamp false.
 </command>
 
+<command name="SHOCKJUMPLIMIT">
+  <parameter name="UseShockJumpLimit" type="logical" default="F" />
+  <if expr="$UseShockJumpLimit">
+    <parameter name="CompMax" type="real" min="1.0" default="4.0" />
+  </if>
+
+#SHOCKJUMPLIMIT
+T			UseShockJumpLimit
+4.0			CompMax
+
+If UseShockJumpLimit is true, the jump applied at the shock vertex is
+limited. The compression gathered over the band (+-nShockWidth vertices,
+or the ramp if UseShockRamp is true) is the velocity jump across the shock
+times the progress step, and the shock crosses one mesh of upstream plasma
+per progress step, so a shock of compression ratio r gives at most
+(1 - 1/r) times the mesh at the shock vertex. With the limit, at most the
+jump of a shock of compression ratio CompMax is put on the shock vertex.
+The compression of the band beyond the limit is not removed: it stays in
+place, in proportion, as gradual compression.
+
+CompMax = 4 is the largest compression ratio of a shock in a gas with
+adiabatic index 5/3.
+
+The default is UseShockJumpLimit false.
+</command>
+
 <command name="DIFFUSIONPARA">
   <parameter name="UseBtotal" type="logical" default="F" />
   <parameter name="TypeMhdDiffusion" type="string" default="sokolov2004" />
