@@ -860,6 +860,43 @@ be too close to the end, so there is a number of nShockMargin
 settign for the "margin" distance.
 </command>
 
+<command name="SHOCKGUARD">
+  <parameter name="UseShockGuard" type="logical" default="F" />
+  <if expr="$UseShockGuard">
+    <parameter name="DuMinGuard" type="real" default="15.0" />
+    <parameter name="WindowGuard" type="real" default="3.0" />
+    <parameter name="TimeReleaseGuard" type="real" min="0.0" default="3600.0" />
+  </if>
+
+#SHOCKGUARD
+T			UseShockGuard
+15.0			DuMinGuard [km/s]
+3.0			WindowGuard [Rsun]
+3600.0			TimeReleaseGuard [s]
+
+Guards of the shock finder. The finder takes the vertex with the
+largest compression of a plasma parcel over one coupling step, anywhere
+ahead of the old shock. A change of the MHD grid (which changes the
+density interpolated to the line in one step while the flow stays smooth)
+or a compression of the background wind far ahead of the shock can be
+taken for the shock. If UseShockGuard is true, two conditions are added.
+
+DuMinGuard: the plasma speed nShockWidth vertices behind the candidate
+must exceed the speed nShockWidth vertices ahead of it by this much.
+Zero or a negative value switches this test off.
+
+WindowGuard: while a shock was found within the last TimeReleaseGuard
+seconds, candidates may be at most this far beyond the old shock.
+After TimeReleaseGuard without a shock the whole line is searched again,
+so that a shock lost for a while can be found again.
+Zero or a negative value switches the window off.
+
+The time of the last detection is not saved in the restart file, so
+after a restart the window is off until the next detection.
+
+The default is UseShockGuard false.
+</command>
+
 <command name="DIFFUSIONPARA">
   <parameter name="UseBtotal" type="logical" default="F" />
   <parameter name="TypeMhdDiffusion" type="string" default="sokolov2004" />

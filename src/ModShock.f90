@@ -33,6 +33,27 @@ module SP_ModShock
   ! Shock algorithm parameters:
   real,    public :: dLogRhoThreshold = 0.01 ! Empirical value
   integer, public :: nShockWidth = 10, nShockMargin = 50
+  ! Guards of the shock finder (#SHOCKGUARD).
+  ! The finder takes the vertex with the largest compression of a plasma
+  ! parcel over one coupling step, anywhere ahead of the old shock. Two
+  ! things other than the shock can win: (1) a change of the MHD grid, which
+  ! changes the density interpolated to the line in one step while the flow
+  ! stays smooth; (2) a real compression of the background wind far ahead
+  ! (stream interaction region). Guards:
+  ! DuMinGuard: the plasma speed nShockWidth vertices behind the candidate
+  !    must exceed the speed nShockWidth vertices ahead by this much
+  !    (a grid change leaves the flow smooth: no speed drop).
+  ! WindowGuard: while a shock was found within the last TimeReleaseGuard
+  !    seconds, candidates are at most this far beyond the parcel of the
+  !    old shock (a shock passes < 0.9 Rs of plasma per 120 s at 5000 km/s).
+  !    After TimeReleaseGuard without a shock the whole line is searched
+  !    again, so that a shock lost for a while can be found again.
+  logical, public :: UseShockGuard     = .false.
+  real,    public :: DuMinGuard        = 15.0    ! [km/s]; <= 0: no speed test
+  real,    public :: WindowGuard       = 3.0     ! [Rsun]; <= 0: no window
+  real,    public :: TimeReleaseGuard  = 3600.0  ! [s]
+  ! Time of the last shock found on each line (not saved in the restart)
+  real, allocatable :: TimeShockLast_B(:)
 
   ! Parameters for the shock coordinates
   integer, public, parameter :: nShockVar = 18, &
@@ -121,6 +142,13 @@ contains
        call read_var('nShockWidth', nShockWidth)
        call read_var('nShockMargin', nShockMargin)
        call read_var('dLogRhoThreshold', dLogRhoThreshold)
+    case('#SHOCKGUARD')
+       call read_var('UseShockGuard', UseShockGuard)
+       if(UseShockGuard)then
+          call read_var('DuMinGuard', DuMinGuard)
+          call read_var('WindowGuard', WindowGuard)
+          call read_var('TimeReleaseGuard', TimeReleaseGuard)
+       end if
     case default
        call CON_stop(NameSub//': Unknown command '//NameCommand)
     end select
@@ -140,6 +168,9 @@ contains
     allocate(divU_II(1:nVertexMax, 1:nLine)) ! divU
     call check_allocate(iError, 'divU_II')
     divU_II = 1.0
+    if(allocated(TimeShockLast_B)) deallocate(TimeShockLast_B)
+    allocate(TimeShockLast_B(1:nLine))
+    TimeShockLast_B = -huge(1.0)
 
     ! allocate and assign values only when we save states for the shock
     if(DoSaveStateShock) then
@@ -251,8 +282,12 @@ contains
     ! shock front is assumed to be location of max log(Rho/RhoOld)
     use ModNumConst, ONLY: cRadToDeg
     use ModCoordTransform, ONLY: xyz_to_rlonlat
-    use SP_ModGrid, ONLY: R_, Rho_, Wave2_, iLineAll0
+    use SP_ModGrid, ONLY: R_, Rho_, Wave2_, iLineAll0, Ux_, Uz_
+    use SP_ModTime, ONLY: DataInputTime
 
+    ! Vertices that may be the shock (see #SHOCKGUARD)
+    logical :: IsCandidate_I(nVertexMax)
+    integer :: i, iBehind, iAhead
     ! Do not search too close to the Sun
     real, parameter :: RShockMin = 1.20  ! *RSun
     integer         :: iShockMin
@@ -291,16 +326,43 @@ contains
        ! note: shock never moves back
        iShockMin = max(iShock_IB(ShockOld_, iLine), nShockWidth+1)
        iShockMax = iEnd - nShockMargin - 1
+       ! candidates: beyond RShockMin and compressed above the threshold
+       IsCandidate_I(iShockMin:iShockMax) = &
+            State_VIB(R_,iShockMin:iShockMax,iLine) > RShockMin .and. &
+            divU_II(iShockMin:iShockMax, iLine) < -dLogRhoThreshold
+       if(UseShockGuard)then
+          ! speed test: |u| behind the candidate exceeds |u| ahead of it
+          if(DuMinGuard > 0.0)then
+             do i = iShockMin, iShockMax
+                if(.not.IsCandidate_I(i)) CYCLE
+                iBehind = max(i - nShockWidth, 1)
+                iAhead  = min(i + nShockWidth, iEnd)
+                ! MhData velocity is in m/s, DuMinGuard in km/s
+                IsCandidate_I(i) = &
+                     norm2(MhData_VIB(Ux_:Uz_,iBehind,iLine)) - &
+                     norm2(MhData_VIB(Ux_:Uz_,iAhead, iLine)) > &
+                     DuMinGuard*1.0e3
+             end do
+          end if
+          ! window: stay near the old shock while it was seen recently
+          if(WindowGuard > 0.0 .and. &
+               iShock_IB(ShockOld_,iLine) /= NoShock_ .and. &
+               DataInputTime - TimeShockLast_B(iLine) <= TimeReleaseGuard) &
+               IsCandidate_I(iShockMin:iShockMax) = &
+               IsCandidate_I(iShockMin:iShockMax) .and. &
+               State_VIB(R_,iShockMin:iShockMax,iLine) <= State_VIB(R_, &
+               iShock_IB(ShockOld_,iLine),iLine) + WindowGuard
+       end if
        ! get the forward grid index for iShockCandidate
-       if (any(State_VIB(R_,iShockMin:iShockMax,iLine) > RShockMin .and. &
-            divU_II(iShockMin:iShockMax, iLine) < -dLogRhoThreshold)) then
+       if (iShockMax >= iShockMin .and. &
+            any(IsCandidate_I(iShockMin:iShockMax))) then
           ! found a candidate for the shock front
           iShockForward = minloc( &
                divU_II(iShockMin:iShockMax, iLine), DIM=1, MASK= &
-               State_VIB(R_,iShockMin:iShockMax,iLine) > RShockMin .and. &
-               divU_II(iShockMin:iShockMax, iLine) < -dLogRhoThreshold)
+               IsCandidate_I(iShockMin:iShockMax))
           iShockCandidate = iShockMin - 1 + iShockForward
           iShock_IB(Shock_, iLine) = iShockCandidate
+          TimeShockLast_B(iLine) = DataInputTime
           ! Snap ShockOld_ to (Shock_ - 1) when:
           !  (a) ShockOld_ == NoShock_  -- the very first detection ever on
           !      this line; identify the "old" location with the nearest

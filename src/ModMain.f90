@@ -126,7 +126,7 @@ contains
        case('#TRIANGULATION')
           if(.not.IsFirstSession) CYCLE
           call read_param_triangulate(NameCommand)
-       case('#TRACESHOCK', '#IDENTIFYSHOCK')
+       case('#TRACESHOCK', '#IDENTIFYSHOCK', '#SHOCKGUARD')
           call read_param_shock(NameCommand)
        case('#TURBULENTSPECTRUM')
           call read_param_turbulence(NameCommand)
