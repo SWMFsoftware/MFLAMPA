@@ -43,6 +43,10 @@ module SP_ModReadMhData
   ! Per-line file units for appended read mode (one open file per field line)
   integer, allocatable :: iUnit_B(:)
 
+  ! Cadence of the appended data, kept so that a processor whose lines
+  ! have all ended keeps stepping in time with the other processors
+  real :: DtDataInput = -1.0
+
 contains
   !============================================================================
   subroutine read_param(NameCommand)
@@ -113,8 +117,17 @@ contains
              CYCLE
           end if
           iUnit_B(iLine) = io_unit_new()
-          call open_file(iUnitIn=iUnit_B(iLine), &
-               file=NameFile, status='old', NameCaller=NameSub)
+          ! Binary (real4/real8) appended files must be opened unformatted:
+          ! read_plot_file reads from the connected unit, and a formatted
+          ! connection fails, which is reported as end of the appended file
+          if(index(TypeMhDataFile, 'real') > 0)then
+             call open_file(iUnitIn=iUnit_B(iLine), &
+                  file=NameFile, status='old', Form='unformatted', &
+                  NameCaller=NameSub)
+          else
+             call open_file(iUnitIn=iUnit_B(iLine), &
+                  file=NameFile, status='old', NameCaller=NameSub)
+          end if
        end do
 
        ! If no files were found, stop
@@ -233,6 +246,18 @@ contains
           write(NameFile,'(a,i3.3,a,i3.3,a)') &
                trim(NameInputDir)//NameMHData//'_',iLon,&
                '_',iLat, NameFileExtension
+          ! A line whose appended file ends before the others (the line
+          ! was lost in the run that saved it) is marked unused and the
+          ! run goes on with the remaining lines
+          if(is_end_of_file(iUnit_B(iLine)))then
+             write(*,'(a)') NameSub//': end of appended file '// &
+                  trim(NameFile)//'; line marked as unused'
+             call close_file(iUnitIn=iUnit_B(iLine))
+             iUnit_B(iLine) = -1
+             Used_B(iLine) = .false.
+             nVertex_B(iLine) = 0
+             CYCLE line
+          end if
           ! Read next block from the already-open per-line file
           call read_plot_file(NameFile          ,&
                iUnitIn    = iUnit_B(iLine)      ,&
@@ -308,7 +333,36 @@ contains
        call offset(iLine, iOffset)
     end do line
 
+    ! In appended mode a processor with no used line left reads nothing,
+    ! so DataInputTime would stall and the main loop would spin (and with
+    ! MPI fall out of step with the other processors); advance it by the
+    ! last data cadence instead
+    if(UseAppendedRead) then
+       if(DataInputTime > DataInputTimeOld) then
+          DtDataInput = DataInputTime - DataInputTimeOld
+       elseif(.not.any(Used_B(1:nLine)) .and. DtDataInput > 0.0) then
+          DataInputTime = DataInputTimeOld + DtDataInput
+       end if
+    end if
+
   end subroutine read_mh_data
+  !============================================================================
+  logical function is_end_of_file(iUnit)
+
+    ! True if no more record can be read from the appended file.
+    ! Reads one record and steps back, so the position is unchanged.
+    integer, intent(in) :: iUnit
+    integer :: iError
+    !--------------------------------------------------------------------------
+    if(index(TypeMhDataFile, 'real') > 0)then
+       read(iUnit, iostat=iError)
+    else
+       read(iUnit, '(a)', iostat=iError)
+    end if
+    is_end_of_file = iError /= 0
+    if(.not.is_end_of_file) backspace(iUnit)
+
+  end function is_end_of_file
   !============================================================================
 end module SP_ModReadMhData
 !==============================================================================
