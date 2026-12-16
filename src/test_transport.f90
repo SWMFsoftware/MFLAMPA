@@ -3928,6 +3928,909 @@ contains
   !============================================================================
 end module ModTestAcceleration
 !==============================================================================
+module ModTestTransport
+
+  ! Tests of the focused transport of energetic particles along a magnetic
+  ! field line: implicit2 of ModPoissonBracket (unchanged) for a proton
+  ! pulse, against exact solutions. The series covers the focused
+  ! transport equation term by term:
+  ! - streaming (this version): test_FocusedStreamingStep, three time
+  !   steps (convergence in Dt), and test_FocusedStreamingMu96, twice the
+  !   cells in mu (convergence in mu), each in a fast default size or, with
+  !   IsFullIn = .true., in the full size;
+  ! - focusing, scattering and cooling: planned, in later tests.
+  ! The tests share the size, the grids, the initial f, the sums,
+  ! diagnostics and norms and the output files. Each term has its own
+  ! subroutines, here set_streaming (its Hamiltonian function at the
+  ! nodes) and advance_streaming (the implicit step), and each test its
+  ! exact solution, here set_exact_streaming. A later term adds its own
+  ! Hamiltonian function or coefficient and a test subroutine.
+  !
+  ! Physics. The focused transport equation for the gyrotropic distribution
+  ! f(s,p,mu,t) of particles with momentum p, speed v and pitch-angle
+  ! cosine mu at the distance s along the field line reads
+  !
+  !   df/dt + mu*v*df/ds + (1 - mu**2)*v/(2*L)*df/dmu + (plasma terms)
+  !         = d/dmu(D_mumu*df/dmu),
+  !
+  ! with the focusing length L, 1/L = -dlnB/ds. The plasma terms are the
+  ! advection with the solar wind and the adiabatic changes of p and mu
+  ! (cooling, betatron and Fermi terms, see ModTestAcceleration). The
+  ! streaming tests keep only the streaming term mu*v*df/ds:
+  ! - no focusing: B is constant along the line (a uniform tube, L = oo);
+  ! - no scattering: D_mumu = 0;
+  ! - no plasma terms: the plasma is at rest (u = 0).
+  ! Each particle keeps p and mu and moves the distance mu*v*t, so
+  !
+  !   f(s,p,mu,t) = f0(s - mu*v*t, p, mu)               (free streaming).
+  !
+  ! Nothing enters through the ends of the line: f0 = 0 below its inner end
+  ! SMin, and the particles that reach an end leave. This isolates the
+  ! streaming flux and its discretization: the protons that move toward
+  ! the Sun leave through the inner end (10.8% of all protons within
+  ! 0.125 h, 31.3% within 1 h), and the pulse spreads as protons of
+  ! different mu and v separate.
+  !
+  ! Sizes (set_size). Lengths in au, times in h, p in units of p10, the
+  ! momentum of a 10 MeV proton. Both sizes have the same release, cells
+  ! in p and in s (0.005 au), time steps (3.6, 0.9 and 0.225 s) and
+  ! Courant numbers:
+  ! - full: 440 cells in s up to 2.2175 au, t = 0 to 1 h, 48 cells in mu
+  !   with 1000, 4000 and 16000 steps, and 96 cells in mu with 16000 steps;
+  ! - fast (the default): 80 cells in s up to 0.4175 au, t = 0 to 0.125 h,
+  !   16 cells in mu with 125, 500 and 2000 steps, and 32 cells in mu with
+  !   2000 steps: 1/132 of the cell updates of the full size. The pulse
+  !   spreads by mu*v*sqrt(Dt*t) from the time step and by v*dmu*t from
+  !   the cells in mu; with 1/8 of the time and cells in mu 3 times wider
+  !   (about sqrt(8)), the two keep about their ratio, so L1 behaves as in
+  !   the full size (smallest at the middle step), though smaller.
+  !
+  ! The momentum cells with S > 0 are split among the processors. The sums
+  ! of each momentum cell are reduced and added in a fixed order, so the
+  ! results do not depend on nProc. Processor 0 prints a few lines of
+  ! diagnostics during each run (show_progress), then the results
+  ! (print_tables, check_streaming), and writes the files of each run
+  ! (save_files).
+
+  use ModPoissonBracket, ONLY: implicit2, UseKoren
+  use ModPlotFile, ONLY: save_plot_file
+  use ModNumConst, ONLY: cPi
+  use ModMpi
+  use SP_ModProc, ONLY: iComm, iProc, nProc, iError
+
+  implicit none
+
+  private ! except
+
+  public:: test_FocusedStreamingStep ! three time steps
+  public:: test_FocusedStreamingMu96 ! twice the cells in mu
+
+  ! Proton rest energy (MeV), speed of light (au/h) and p10 in units of
+  ! m*c (the momentum of a 10 MeV proton)
+  real, parameter:: cRestMeV = 938.27208816, &
+       cLight = 299792.458*3600/149597870.7, &
+       p10 = sqrt(10*(10 + 2*cRestMeV))/cRestMeV
+  ! Center and width of the pulse (au), half width of S in ln p and the
+  ! anisotropy of f0; the floor added to f at t = 0, and the largest
+  ! argument of exp(-x) that is evaluated (exp(-x) = 0 beyond it)
+  real, parameter:: sRelease = 0.1, Sigma = 0.02, WidthLnP = 0.35, &
+       Tilt = 0.6, cFloor = 1e-30, ExpMax = 700.0
+  ! Momentum grid: nP logarithmic cells in p from PMin to PMax (units of
+  ! p10); the inner end SMin of the line (au)
+  integer, parameter:: nP = 80
+  real, parameter:: PMin = 0.27, PMax = 1.5, SMin = 0.0175
+  ! Nodes of the Gauss-Legendre rules per cell: f0, v and E in ln p, f0 in
+  ! s, the exact f in ln p and in mu
+  integer, parameter:: nGaussP0 = 48, nGaussS0 = 12, nGaussP = 6, &
+       nGaussMu = 8
+  ! Reference values of L1 and L1_s of the runs of the Step test (three
+  ! time steps) and of the Mu96 test. Full size: the same runs with an
+  ! implicit step that differs from implicit2 in the second limiter (the
+  ! face toward smaller s takes its own increment), in a positivity limit
+  ! of the corrections and in symmetric sweeps to a residual of 1e-12 (the
+  ! positivity limit acts only at 3.6 s). Fast size: these runs.
+  real, parameter:: &
+       RefL1Full_I(4)  = [0.21384, 0.10385, 0.12549, 0.08243], &
+       RefL1sFull_I(4) = [7.0034e-3, 4.7649e-3, 4.6468e-3, 1.4465e-3], &
+       RefL1Fast_I(4)  = [0.04925, 0.02766, 0.02913, 0.02151], &
+       RefL1sFast_I(4) = [1.6311e-2, 4.6147e-3, 3.0110e-3, 2.8748e-3]
+  ! PASS: tolerances of L1 and L1_s relative to the reference values
+  real, parameter:: TolL1 = 0.02, TolL1s = 0.1
+  ! Results of a run: N/N0 - 1 (f, exact f), L1, L1_s, L1_mu, A1 (f,
+  ! exact f), <E>/<E0> (f, exact f), the width of the 10 MeV pulse (f,
+  ! exact f), the part below s0 (f, exact f), min f, max Courant number
+  ! and the wall time
+  integer, parameter:: nResult = 16
+
+  ! Size (set_size): full or fast, the number of cells in s, the outer end
+  ! of the line (au), the end time (h), the tolerance of N/N0 (absolute)
+  ! for PASS, and the end time and the range in s as text for the printout
+  logical:: IsFull = .false.
+  integer:: nS = 0
+  real:: SMax = 0.0, tFinal = 0.0, TolNumber = 0.0
+  character(len=24):: NameTime = '', NameRangeS = ''
+  ! Momentum grid (set_momentum_grid): faces in ln p, widths in
+  ! q = p**3/3, cell averages (weight p**2*dp) of S, v (au/h) and E (MeV)
+  real:: LnPFace_I(0:nP), DeltaQ_I(nP), Spectrum_I(nP), Speed_I(nP), &
+       Energy_I(nP)
+  ! The 10 MeV cell, the first and last cells with S > 0, and the first
+  ! and last of them advanced by this processor
+  integer:: iBand = 0, iPMin = 0, iPMax = 0, iFirst = 0, iLast = 0
+  ! Grids in mu and s (set_grid_mu_s): cells in mu and the number of cells
+  ! in s with centers below s0; the widths of the cells; the faces in mu
+  ! (one ghost face at either end) and the cell centers in mu, the faces
+  ! and centers in s, the cell averages of exp(-(s - s0)**2/(2*sigma**2))
+  ! and the cell volumes ds*dmu (B = 1, one layer of ghost cells)
+  integer:: nMu = 0, nBelow = 0
+  real:: DeltaMu = 0.0, DeltaS = 0.0
+  real, allocatable:: Mu_I(:), MuCell_I(:), SFace_I(:), SCell_I(:), &
+       Pulse_I(:), Volume_G(:,:)
+  ! Sums of each momentum cell (add_sums): V*f at t = 0, and at the time of
+  ! the last sums V*f, V*fExact, V*|f - fExact| and V*|fExact|; V*f and
+  ! V*fExact summed over mu (SumS) and over s (SumMu); f and exact f of the
+  ! 10 MeV pulse in the last cell in mu; min f since t = 0 (0 if larger)
+  real:: Sum_VI(5,nP), DistrMin = 0.0
+  real, allocatable:: SumS_VII(:,:,:), SumMu_VII(:,:,:), Band_VI(:,:)
+  ! Distributions in s and in mu (dN/N0 per cell, get_results)
+  real, allocatable:: DistS_VI(:,:), DistMu_VI(:,:)
+
+contains
+  !============================================================================
+  subroutine test_FocusedStreamingStep(IsFullIn)
+
+    ! Steps of 3.6, 0.9 and 0.225 s: 16 cells in mu (fast) or 48
+    ! (IsFullIn = .true.)
+
+    logical, optional, intent(in):: IsFullIn
+    !--------------------------------------------------------------------------
+    call set_size(IsFullIn)
+    if(IsFull)then
+       call test_streaming('test_FocusedStreamingStep', &
+            'steps of 3.6, 0.9 and 0.225 s', 48, [1000, 4000, 16000], &
+            RefL1Full_I(1:3), RefL1sFull_I(1:3))
+    else
+       call test_streaming('test_FocusedStreamingStep', &
+            'steps of 3.6, 0.9 and 0.225 s, fast size', 16, &
+            [125, 500, 2000], RefL1Fast_I(1:3), RefL1sFast_I(1:3))
+    end if
+
+  end subroutine test_FocusedStreamingStep
+  !============================================================================
+  subroutine test_FocusedStreamingMu96(IsFullIn)
+
+    ! Twice the cells in mu of the finest Step run: 32 cells in mu (fast)
+    ! or 96 (IsFullIn = .true.)
+
+    logical, optional, intent(in):: IsFullIn
+    !--------------------------------------------------------------------------
+    call set_size(IsFullIn)
+    if(IsFull)then
+       call test_streaming('test_FocusedStreamingMu96', &
+            '96 cells in mu', 96, [16000], RefL1Full_I(4:4), &
+            RefL1sFull_I(4:4))
+    else
+       call test_streaming('test_FocusedStreamingMu96', &
+            '32 cells in mu, fast size (96 in the full size)', 32, [2000], &
+            RefL1Fast_I(4:4), RefL1sFast_I(4:4))
+    end if
+
+  end subroutine test_FocusedStreamingMu96
+  !============================================================================
+  subroutine set_size(IsFullIn)
+
+    ! The full size (IsFullIn = .true.) or the fast default: the line ends
+    ! at SMax after nS cells of 0.005 au, and the runs end at tFinal. The
+    ! error of N/N0, that of the outflow through the inner end, is up to
+    ! 1.3e-3 at 0.125 h (fast runs) and 1.7e-4 at 1 h (full runs), hence
+    ! the two tolerances TolNumber.
+
+    logical, optional, intent(in):: IsFullIn
+    !--------------------------------------------------------------------------
+    IsFull = .false.
+    if(present(IsFullIn)) IsFull = IsFullIn
+    if(IsFull)then
+       nS = 440; SMax = 2.2175; tFinal = 1.0; TolNumber = 5e-4
+       NameTime = '1 h'; NameRangeS = '(0.0175 to 2.2175 au)'
+    else
+       nS = 80; SMax = 0.4175; tFinal = 0.125; TolNumber = 2e-3
+       NameTime = '0.125 h'; NameRangeS = '(0.0175 to 0.4175 au)'
+    end if
+
+  end subroutine set_size
+  !============================================================================
+  subroutine test_streaming(NameTest, NameCase, nMuIn, nStep_I, RefL1Run_I, &
+       RefL1sRun_I)
+
+    ! Runs on nMuIn cells in mu with nStep_I steps, in the size of
+    ! set_size: prints a banner and the setup, makes the runs, then prints
+    ! the tables (one row per run) and PASS or FAIL. RefL1Run_I and
+    ! RefL1sRun_I: the reference values of L1 and L1_s of the runs
+
+    character(len=*), intent(in):: NameTest, NameCase
+    integer, intent(in):: nMuIn, nStep_I(:)
+    real, intent(in):: RefL1Run_I(:), RefL1sRun_I(:)
+
+    real:: Result_VI(nResult,size(nStep_I))
+    integer:: iRun
+    character(len=12):: NameStep
+    character(len=len(NameTest)+len(NameCase)+2):: NameTitle
+    !--------------------------------------------------------------------------
+    call set_momentum_grid
+    call set_grid_mu_s(nMuIn)
+    NameTitle = NameTest//': '//NameCase
+    if(iProc == 0)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+       write(*,'(a)') ' streaming alone: uniform tube, no focusing,'// &
+            ' scattering or plasma terms;'
+       write(*,'(a)') ' exact f = f0(s - mu*v*t, p, mu), t = 0 to '// &
+            trim(NameTime)//', s in au, p in p10 (10 MeV)'
+       write(*,'(a)') ' f0 = S(p)*(1 + 0.6*mu)*exp(-(s - 0.1)**2/'// &
+            '(2*0.02**2)),'
+       write(*,'(a)') ' S = exp(1 - 1/(1 - z**2)), z = ln(p)/0.35;'// &
+            ' 80 log cells in p (0.27 to 1.5),'
+       write(*,'(1x,i0,a,i0,a)') nS, ' cells in s '//trim(NameRangeS)// &
+            ', ', nMu, ' cells in mu; implicit2 per p cell'
+       write(*,'(a)') ' and step (s first, Koren limiter), Dt = '// &
+            trim(NameTime)//'/nStep'
+    end if
+    UseKoren = .true.
+    do iRun = 1, size(nStep_I)
+       write(NameStep,'(i0)') nStep_I(iRun)
+       call run_streaming(nStep_I(iRun), NameTest//'_'//trim(NameStep), &
+            Result_VI(:,iRun))
+    end do
+    UseKoren = .false.
+    call print_tables(nStep_I, Result_VI, RefL1Run_I, RefL1sRun_I)
+    call check_streaming(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I)
+
+  end subroutine test_streaming
+  !============================================================================
+  subroutine run_streaming(nStep, NameFile, Result_V)
+
+    ! One run with nStep steps to tFinal on the grids of set_momentum_grid
+    ! and set_grid_mu_s; Result_V as described at nResult. Every quarter of
+    ! the run, the exact solution, the sums and one line of diagnostics. If
+    ! iProc = 0, writes NameFile.out and NameFile_mu.out.
+
+    integer, intent(in):: nStep
+    character(len=*), intent(in):: NameFile
+    real, intent(out):: Result_V(nResult)
+
+    ! f of the momentum cells of this processor (s first, mu second, two
+    ! layers of ghost cells) and -H_mus at the nodes
+    real, allocatable:: Distr_GI(:,:,:), Hamiltonian_NI(:,:,:)
+    ! Exact cell averages of one momentum cell
+    real:: Exact_C(nS,nMu)
+    real:: Dt, Time, CpuTime
+    integer:: i, iStep
+    !--------------------------------------------------------------------------
+    allocate(Distr_GI(-1:nS+2,-1:nMu+2,iFirst:iLast), &
+         Hamiltonian_NI(-1:nS+1,-1:nMu+1,iFirst:iLast))
+    Dt = tFinal/nStep
+    call init_sums
+    call MPI_barrier(iComm, iError)
+    CpuTime = MPI_wtime()
+    do i = iFirst, iLast
+       call set_initial_f(i, Distr_GI(:,:,i))
+       call set_streaming(i, Hamiltonian_NI(:,:,i))
+       call add_sums(i, Distr_GI(:,:,i))
+    end do
+    do iStep = 1, nStep
+       do i = iFirst, iLast
+          call set_ghost_cells(Distr_GI(:,:,i))
+          call advance_streaming(Distr_GI(:,:,i), Hamiltonian_NI(:,:,i), &
+               Dt)
+          DistrMin = min(DistrMin, minval(Distr_GI(1:nS,1:nMu,i)))
+       end do
+       ! The first step at or after each quarter of the run
+       if(4*iStep/nStep == 4*(iStep - 1)/nStep) CYCLE
+       Time = tFinal*iStep/nStep
+       if(iStep == nStep) Time = tFinal
+       do i = iFirst, iLast
+          call set_exact_streaming(i, Time, Exact_C)
+          call add_sums(i, Distr_GI(:,:,i), Exact_C)
+       end do
+       call show_progress(iStep, nStep, Time)
+    end do
+    call reduce_sums
+    CpuTime = MPI_wtime() - CpuTime
+    call get_results(Dt, CpuTime, Result_V)
+    if(iProc == 0) call save_files(NameFile, nStep)
+    deallocate(Distr_GI, Hamiltonian_NI)
+
+  end subroutine run_streaming
+  !============================================================================
+  subroutine set_momentum_grid
+
+    ! Momentum grid: nP logarithmic cells in p from PMin to PMax (0.73 to
+    ! 22 MeV). The release spectrum
+    !   S = exp(1 - 1/(1 - z**2)) for |z| < 1 (0 else), z = ln(p)/0.35,
+    ! holds protons from 5 to 20 MeV, most at 10 MeV; only the 34 cells
+    ! with S > 0 are advanced, in contiguous parts on the processors. The
+    ! speed is relativistic: with x = p*p10/(m*c) (m: proton mass),
+    ! v = c*x/sqrt(1 + x**2) (1.04 au/h at 10 MeV), and the kinetic energy
+    ! is E = m*c**2*(sqrt(1 + x**2) - 1). The cell averages of S, v and E
+    ! use the Gauss-Legendre rule in ln p with nGaussP0 nodes and the
+    ! weight p**3 (i.e. p**2*dp). iBand: the cell with its center closest
+    ! to p10.
+
+    ! Gauss-Legendre nodes and weights on [-1,1]
+    real:: x_I(nGaussP0), w_I(nGaussP0)
+    real:: LnP, p, Weight
+    integer:: i, l, nActive
+    !--------------------------------------------------------------------------
+    call gauss_legendre(nGaussP0, x_I, w_I)
+    do i = 0, nP
+       LnPFace_I(i) = log(PMin) + i*log(PMax/PMin)/nP
+    end do
+    do i = 1, nP
+       DeltaQ_I(i) = (exp(3*LnPFace_I(i)) - exp(3*LnPFace_I(i-1)))/3
+       Spectrum_I(i) = 0.0; Speed_I(i) = 0.0; Energy_I(i) = 0.0
+       do l = 1, nGaussP0
+          LnP = 0.5*(LnPFace_I(i-1) + LnPFace_I(i) &
+               + (LnPFace_I(i) - LnPFace_I(i-1))*x_I(l))
+          p = exp(LnP)
+          Weight = 0.5*(LnPFace_I(i) - LnPFace_I(i-1))*w_I(l)*p**3 &
+               /DeltaQ_I(i)
+          Spectrum_I(i) = Spectrum_I(i) + Weight*spectrum(p)
+          Speed_I(i) = Speed_I(i) + Weight*speed(p)
+          Energy_I(i) = Energy_I(i) + Weight*kinetic(p)
+       end do
+    end do
+    iBand = minloc(abs(LnPFace_I(0:nP-1) + LnPFace_I(1:nP)), DIM=1)
+    iPMin = nP + 1; iPMax = 0
+    do i = 1, nP
+       if(Spectrum_I(i) <= 0.0) CYCLE
+       iPMin = min(iPMin, i); iPMax = i
+    end do
+    nActive = iPMax - iPMin + 1
+    iFirst = iPMin + (iProc*nActive)/nProc
+    iLast  = iPMin + ((iProc + 1)*nActive)/nProc - 1
+
+  end subroutine set_momentum_grid
+  !============================================================================
+  subroutine set_grid_mu_s(nMuIn)
+
+    ! Grids in mu (nMuIn uniform cells from -1 to 1, one ghost face at
+    ! either end) and in s (nS cells of 0.005 au from SMin to SMax), the
+    ! cell volumes ds*dmu (B = 1) for implicit2, the cell averages in s of
+    ! the pulse exp(-(s - s0)**2/(2*sigma**2)), s0 = 0.1 au and sigma =
+    ! 0.02 au (Gauss-Legendre rule with nGaussS0 nodes), and nBelow, the
+    ! number of cells with centers below s0
+
+    integer, intent(in):: nMuIn
+
+    ! Gauss-Legendre nodes and weights on [-1,1]
+    real:: x_I(nGaussS0), w_I(nGaussS0)
+    integer:: j, k
+    !--------------------------------------------------------------------------
+    nMu = nMuIn
+    if(allocated(Mu_I)) deallocate(Mu_I, MuCell_I, SFace_I, SCell_I, &
+         Pulse_I, Volume_G)
+    allocate(Mu_I(-1:nMu+1), MuCell_I(nMu), SFace_I(0:nS), SCell_I(nS), &
+         Pulse_I(nS), Volume_G(0:nS+1,0:nMu+1))
+    DeltaMu = 2.0/nMu
+    do j = -1, nMu + 1
+       Mu_I(j) = -1 + j*DeltaMu
+    end do
+    Mu_I(0) = -1.0; Mu_I(nMu) = 1.0
+    MuCell_I = 0.5*(Mu_I(0:nMu-1) + Mu_I(1:nMu))
+    DeltaS = (SMax - SMin)/nS
+    do k = 0, nS
+       SFace_I(k) = SMin + k*DeltaS
+    end do
+    SCell_I = 0.5*(SFace_I(0:nS-1) + SFace_I(1:nS))
+    Volume_G = DeltaS*DeltaMu
+    call gauss_legendre(nGaussS0, x_I, w_I)
+    do k = 1, nS
+       Pulse_I(k) = 0.5*sum(w_I*exp_cut(0.5*((SCell_I(k) &
+            + 0.5*DeltaS*x_I - sRelease)/Sigma)**2))
+    end do
+    nBelow = count(SCell_I < sRelease - 0.25*DeltaS)
+
+  end subroutine set_grid_mu_s
+  !============================================================================
+  subroutine set_initial_f(iP, Distr_G)
+
+    ! f of the momentum cell iP at t = 0: the cell averages of
+    !   f0 = S(p)*(1 + 0.6*mu)*exp(-(s - s0)**2/(2*sigma**2))
+    ! (the factor 1 + 0.6*mu is linear: its value at the cell center), plus
+    ! cFloor = 1e-30 in every physical cell, so that no value underflows
+    ! (the tails of the pulse would; NAG reports underflows when the run
+    ! ends); the floor changes no printed digit and the files by less than
+    ! 2e-27 of their maximum. The ghost cells are 0.
+
+    integer, intent(in):: iP
+    real, intent(out):: Distr_G(-1:nS+2,-1:nMu+2)
+
+    integer:: j
+    !--------------------------------------------------------------------------
+    Distr_G = 0.0
+    do j = 1, nMu
+       Distr_G(1:nS,j) = Spectrum_I(iP)*(1 + Tilt*MuCell_I(j))*Pulse_I &
+            + cFloor
+    end do
+
+  end subroutine set_initial_f
+  !============================================================================
+  subroutine set_ghost_cells(Distr_G)
+
+    ! Ghost cells in mu: mirror images beyond mu = -1 and 1 (with
+    ! 1 - mu**2 = 0 at both ends there is no flux across them). The two
+    ! layers of ghost cells beyond either end in s keep f = 0: no inflow,
+    ! free outflow.
+
+    real, intent(inout):: Distr_G(-1:nS+2,-1:nMu+2)
+    !--------------------------------------------------------------------------
+    Distr_G(:,0) = Distr_G(:,1); Distr_G(:,-1) = Distr_G(:,2)
+    Distr_G(:,nMu+1) = Distr_G(:,nMu)
+    Distr_G(:,nMu+2) = Distr_G(:,nMu-1)
+
+  end subroutine set_ghost_cells
+  !============================================================================
+  subroutine set_streaming(iP, Hamiltonian_N)
+
+    ! The streaming term of the momentum cell iP: -H_mus at the nodes.
+    !
+    ! Poisson bracket form. Per unit magnetic flux, the phase volume of a
+    ! flux tube is dV = (ds/B)*d(p**3/3)*dmu. With the Hamiltonian function
+    !
+    !   H_mus = (1 - mu**2)*v/(2*B),
+    !
+    ! streaming and focusing make one Poisson bracket in (mu, s):
+    !
+    !   (1/B)*df/dt + {f, H_mus}_{mu,s} = 0,
+    !   {f, H}_{mu,s} = df/dmu*dH/ds - df/ds*dH/dmu,
+    !
+    ! since -dH/dmu = mu*v/B (streaming) and dH/ds = (1 - mu**2)*v/(2*B*L)
+    ! (focusing). The bracket is a divergence in (mu, s): integrated over a
+    ! cell it is a sum of fluxes f_face*deltaH, where deltaH, the difference
+    ! of H between the two end nodes of the face, is the exact integral of
+    ! the phase velocity across the face. H is given at the nodes
+    ! (s_k+1/2, mu_j+1/2), and for constant B:
+    ! - s faces: deltaH = v/(2*B)*((mu_j+1/2)**2 - (mu_j-1/2)**2)
+    !   = mu_j*v*dmu/B, with the cell center mu_j: all particles in one cell
+    !   in mu move at the speed mu_j*v (the pulses of neighboring cells are
+    !   v*dmu*t apart, 0.044 au after 1 h at 10 MeV with 48 cells, while
+    !   the exact f is sheared continuously across each cell);
+    ! - mu faces: deltaH ~ 1/B(s_k-1/2) - 1/B(s_k+1/2) = 0, no focusing.
+    ! With the cell volume V = ds*dmu/B, the cell averages obey
+    ! df_j,k/dt = -mu_j*v*(f_j,k+1/2 - f_j,k-1/2)/ds, the finite-volume form
+    ! of the streaming term. On a field line with varying B the same H also
+    ! gives the focusing; here only the constant B (= 1) switches it off.
+    ! implicit2 takes s as the first and mu as the second coordinate.
+    ! Swapping the coordinates changes the sign of the bracket, so the
+    ! nodes hold -H_mus.
+
+    integer, intent(in):: iP
+    real, intent(out):: Hamiltonian_N(-1:nS+1,-1:nMu+1)
+
+    integer:: j
+    !--------------------------------------------------------------------------
+    do j = -1, nMu + 1
+       Hamiltonian_N(:,j) = -0.5*(1 - Mu_I(j)**2)*Speed_I(iP)
+    end do
+
+  end subroutine set_streaming
+  !============================================================================
+  subroutine advance_streaming(Distr_G, Hamiltonian_N, Dt)
+
+    ! One step Dt of the streaming term for one momentum cell: implicit2
+    ! with s as the first and mu as the second coordinate (Volume_G =
+    ! ds*dmu, Hamiltonian_N = -H_mus at the nodes). In the step:
+    ! - the first-order upwind fluxes are implicit (backward Euler, the
+    !   upwind neighbor at the new time level);
+    ! - the second-order corrections are explicit, from f at the start of
+    !   the step: on the outflow face, f_face = f + l with the Koren limiter
+    !   (UseKoren = .true.), D = f_down - f, Du = f - f_up and
+    !     l = sign(1,D)*min(|D|, max(2*|D| + sign(1,D)*Du, 0)/6),
+    !   i.e. f_face = f + D/3 + Du/6 (third-order upwind-biased) where the
+    !   limiter is not active; the sum of the corrections leaving a cell is
+    !   also limited by the upwind difference (second limiter);
+    ! - first order in time: the implicit upwind part adds the diffusion
+    !   (mu*v)**2*Dt/2, which widens the pulse of width sigma to about
+    !   sqrt(sigma**2 + (mu*v)**2*Dt*t) (0.039 au after 1 h at 3.6 s, for
+    !   10 MeV and mu ~ 1); it offsets part of the error from the mu cells;
+    ! - there is no flux across the mu faces, so each row of fixed mu is one
+    !   tridiagonal system along s, solved directly with the Thomas
+    !   algorithm (IsTetradiagNoUu: the rows are not coupled, Ll = Uu = 0);
+    ! - implicit, so Dt need not keep C = mu*v*Dt/ds <= 1 for stability,
+    !   but f stays positive only for a smaller C (with 12 cells in mu,
+    !   min f < 0 at max C = 0.53, not at 0.35); here max C = 0.29, 0.072
+    !   and 0.018 for 3.6, 0.9 and 0.225 s (0.28, 0.069 and 0.017 with 16
+    !   cells in mu).
+    ! In the sum of the outflow increments of the second limiter, implicit2
+    ! takes the face toward smaller j (here mu) from the array of the faces
+    ! of the first coordinate (here the s face of the row below). With s
+    ! first this only weakens the second limiter in the cells with mu < 0
+    ! (and in the first row with mu > 0); with mu first, all second-order
+    ! corrections of the cells with mu < 0 would vanish in a uniform tube.
+
+    real, intent(inout):: Distr_G(-1:nS+2,-1:nMu+2)
+    real, intent(in):: Hamiltonian_N(-1:nS+1,-1:nMu+1), Dt
+
+    ! Time step for implicit2, which may change it
+    real:: DtIn
+    !--------------------------------------------------------------------------
+    DtIn = Dt
+    call implicit2(nS, nMu, Distr_G, Volume_G, Hamiltonian_N, DtIn=DtIn, &
+         IsTetradiagNoUu=.true.)
+
+  end subroutine advance_streaming
+  !============================================================================
+  subroutine set_exact_streaming(iP, Time, Exact_C)
+
+    ! Exact_C: the exact f of the momentum cell iP at Time,
+    ! f0(s - mu*v*Time, p, mu) with f0 = 0 below SMin, averaged over each
+    ! cell with Gauss-Legendre rules in ln p (nGaussP nodes, weight p**3)
+    ! and in mu (nGaussMu nodes) and exactly in s with the error function
+    ! (the shifted cell starts at SMin at the earliest)
+
+    integer, intent(in):: iP
+    real, intent(in):: Time
+    real, intent(out):: Exact_C(nS,nMu)
+
+    ! Gauss-Legendre nodes and weights on [-1,1] in ln p and in mu
+    real:: xP_I(nGaussP), wP_I(nGaussP), xMu_I(nGaussMu), wMu_I(nGaussMu)
+    real:: LnP, p, Weight, v, Mu, Shift, Erf_I(0:nS)
+    integer:: j, k, l, m
+    !--------------------------------------------------------------------------
+    call gauss_legendre(nGaussP, xP_I, wP_I)
+    call gauss_legendre(nGaussMu, xMu_I, wMu_I)
+    Exact_C = 0.0
+    do l = 1, nGaussP
+       LnP = 0.5*(LnPFace_I(iP-1) + LnPFace_I(iP) &
+            + (LnPFace_I(iP) - LnPFace_I(iP-1))*xP_I(l))
+       p = exp(LnP)
+       Weight = 0.5*(LnPFace_I(iP) - LnPFace_I(iP-1))*wP_I(l)*p**3 &
+            /DeltaQ_I(iP)*spectrum(p)
+       if(Weight <= 0.0) CYCLE
+       v = speed(p)
+       do j = 1, nMu; do m = 1, nGaussMu
+          Mu = MuCell_I(j) + 0.5*DeltaMu*xMu_I(m)
+          Shift = v*Mu*Time
+          do k = 0, nS
+             Erf_I(k) = erf((max(SFace_I(k) - Shift, SMin) - sRelease) &
+                  /(sqrt(2.0)*Sigma))
+          end do
+          Exact_C(:,j) = Exact_C(:,j) + Weight*0.5*wMu_I(m) &
+               *(1 + Tilt*Mu)*(Erf_I(1:nS) - Erf_I(0:nS-1))
+       end do; end do
+    end do
+    Exact_C = Exact_C*sqrt(0.5*cPi)*Sigma/DeltaS
+
+  end subroutine set_exact_streaming
+  !============================================================================
+  subroutine init_sums
+
+    ! Allocates the sums and the distributions for the grids of
+    ! set_grid_mu_s and sets the sums and min f to 0
+    !--------------------------------------------------------------------------
+    if(allocated(SumS_VII)) deallocate(SumS_VII, SumMu_VII, Band_VI, &
+         DistS_VI, DistMu_VI)
+    allocate(SumS_VII(2,nS,nP), SumMu_VII(2,nMu,nP), Band_VI(2,nS), &
+         DistS_VI(2,nS), DistMu_VI(2,nMu))
+    Sum_VI = 0.0; SumS_VII = 0.0; SumMu_VII = 0.0; Band_VI = 0.0
+    DistrMin = 0.0
+
+  end subroutine init_sums
+  !============================================================================
+  subroutine add_sums(iP, Distr_G, Exact_C)
+
+    ! Sums of the momentum cell iP with V = d(p**3/3)*dmu*ds: V*f at t = 0
+    ! (Exact_C absent); else V*f, V*fExact, V*|f - fExact| and V*|fExact|,
+    ! V*f and V*fExact summed over mu and over s, and f and exact f of the
+    ! 10 MeV pulse in the last cell in mu
+
+    integer, intent(in):: iP
+    real, intent(in):: Distr_G(-1:nS+2,-1:nMu+2)
+    real, optional, intent(in):: Exact_C(nS,nMu)
+
+    real:: Volume
+    !--------------------------------------------------------------------------
+    Volume = DeltaQ_I(iP)*DeltaMu*DeltaS
+    if(.not.present(Exact_C))then
+       Sum_VI(1,iP) = Volume*sum(Distr_G(1:nS,1:nMu))
+       RETURN
+    end if
+    Sum_VI(2,iP) = Volume*sum(Distr_G(1:nS,1:nMu))
+    Sum_VI(3,iP) = Volume*sum(Exact_C)
+    Sum_VI(4,iP) = Volume*sum(abs(Distr_G(1:nS,1:nMu) - Exact_C))
+    Sum_VI(5,iP) = Volume*sum(abs(Exact_C))
+    SumS_VII(1,:,iP) = Volume*sum(Distr_G(1:nS,1:nMu), DIM=2)
+    SumS_VII(2,:,iP) = Volume*sum(Exact_C, DIM=2)
+    SumMu_VII(1,:,iP) = Volume*sum(Distr_G(1:nS,1:nMu), DIM=1)
+    SumMu_VII(2,:,iP) = Volume*sum(Exact_C, DIM=1)
+    if(iP /= iBand) RETURN
+    Band_VI(1,:) = Distr_G(1:nS,nMu)
+    Band_VI(2,:) = Exact_C(:,nMu)
+
+  end subroutine add_sums
+  !============================================================================
+  subroutine show_progress(iStep, nStep, Time)
+
+    ! One line of diagnostics at Time (step iStep of nStep) from the sums of
+    ! add_sums on all processors: N/N0 - 1 of f and of the exact f, min f
+    ! since t = 0 (0 if larger) and L1. Processor 0 prints it, after a
+    ! header at the first quarter of the run.
+
+    integer, intent(in):: iStep, nStep
+    real, intent(in):: Time
+
+    ! The sums and min f of all processors
+    real:: SumAll_VI(5,nP), DistrMinAll, Number0
+    !--------------------------------------------------------------------------
+    SumAll_VI = Sum_VI
+    call MPI_allreduce(MPI_IN_PLACE, SumAll_VI, size(SumAll_VI), MPI_REAL, &
+         MPI_SUM, iComm, iError)
+    call MPI_allreduce(DistrMin, DistrMinAll, 1, MPI_REAL, MPI_MIN, iComm, &
+         iError)
+    if(iProc /= 0) RETURN
+    Number0 = sum(SumAll_VI(1,:))
+    if(4*(iStep - 1) < nStep) write(*,'(a)') &
+         ' nMu nStep    t[h]    N/N0-1     exact     min f        L1'
+    write(*,'(i4,i6,f8.4,2f10.6,es10.2,f10.5)') nMu, nStep, Time, &
+         sum(SumAll_VI(2,:))/Number0 - 1, sum(SumAll_VI(3,:))/Number0 - 1, &
+         DistrMinAll, sum(SumAll_VI(4,:))/sum(SumAll_VI(5,:))
+
+  end subroutine show_progress
+  !============================================================================
+  subroutine reduce_sums
+
+    ! Adds the sums of all processors (each element is nonzero on one
+    ! processor at most) and takes the smallest min f
+    !--------------------------------------------------------------------------
+    call MPI_allreduce(MPI_IN_PLACE, Sum_VI, size(Sum_VI), MPI_REAL, &
+         MPI_SUM, iComm, iError)
+    call MPI_allreduce(MPI_IN_PLACE, SumS_VII, size(SumS_VII), MPI_REAL, &
+         MPI_SUM, iComm, iError)
+    call MPI_allreduce(MPI_IN_PLACE, SumMu_VII, size(SumMu_VII), &
+         MPI_REAL, MPI_SUM, iComm, iError)
+    call MPI_allreduce(MPI_IN_PLACE, Band_VI, size(Band_VI), MPI_REAL, &
+         MPI_SUM, iComm, iError)
+    call MPI_allreduce(MPI_IN_PLACE, DistrMin, 1, MPI_REAL, MPI_MIN, &
+         iComm, iError)
+
+  end subroutine reduce_sums
+  !============================================================================
+  subroutine get_results(Dt, CpuTime, Result_V)
+
+    ! Result_V (see nResult) of a run with the step Dt and the wall time
+    ! CpuTime, from the sums of all momentum cells added in a fixed order,
+    ! and the distributions in s and in mu (dN/N0 per cell):
+    ! - N/N0 - 1: minus the part of the protons that has left the grid;
+    ! - L1 = sum(V*|f - fExact|)/sum(V*|fExact|) over all (p, mu, s) cells;
+    ! - L1_s and L1_mu: the same for the distributions in s and in mu, the
+    !   sums of V*f over the two other coordinates divided by N0;
+    ! - A1 = 3*<mu> (cell centers) and the mean kinetic energy <E>/<E0>;
+    ! - the root-mean-square width in s of the 10 MeV pulse in the last
+    !   cell in mu, and the part of the protons on the grid below s0
+    !   (cell centers below s0);
+    ! - min f, the largest Courant number mu*v*Dt/ds and the wall time.
+
+    real, intent(in):: Dt, CpuTime
+    real, intent(out):: Result_V(nResult)
+
+    real:: Number0, Energy0
+    !--------------------------------------------------------------------------
+    Number0 = sum(Sum_VI(1,:))
+    DistS_VI = sum(SumS_VII, DIM=3)/Number0
+    DistMu_VI = sum(SumMu_VII, DIM=3)/Number0
+    Energy0 = sum(Energy_I*Sum_VI(1,:))/Number0
+    Result_V(1:2) = [sum(Sum_VI(2,:)), sum(Sum_VI(3,:))]/Number0 - 1
+    Result_V(3) = sum(Sum_VI(4,:))/sum(Sum_VI(5,:))
+    Result_V(4) = sum(abs(DistS_VI(1,:) - DistS_VI(2,:))) &
+         /sum(DistS_VI(2,:))
+    Result_V(5) = sum(abs(DistMu_VI(1,:) - DistMu_VI(2,:))) &
+         /sum(DistMu_VI(2,:))
+    Result_V(6:7) = 3*matmul(DistMu_VI, MuCell_I)/sum(DistMu_VI, DIM=2)
+    Result_V(8:9) = matmul(Sum_VI(2:3,:), Energy_I) &
+         /sum(Sum_VI(2:3,:), DIM=2)/Energy0
+    Result_V(10:11) = [rms_width(Band_VI(1,:)), rms_width(Band_VI(2,:))]
+    Result_V(12:13) = sum(DistS_VI(:,1:nBelow), DIM=2) &
+         /sum(DistS_VI, DIM=2)
+    Result_V(14) = DistrMin
+    Result_V(15) = MuCell_I(nMu)*Speed_I(iPMax)*Dt/DeltaS
+    Result_V(16) = CpuTime
+
+  end subroutine get_results
+  !============================================================================
+  subroutine save_files(NameFile, nStep)
+
+    ! The files of a run with nStep steps, NameFile = <NameTest>_<nStep>:
+    !   NameFile.out     s, dN/(N0*ds) (f and exact f), and f and exact f
+    !                    of the 10 MeV pulse in the last cell in mu
+    !   NameFile_mu.out  mu, dN/(N0*dmu) (f and exact f)
+    ! The step counts of the fast runs (125, 500 and 2000) differ from
+    ! those of the full runs (1000, 4000 and 16000), so their files do not
+    ! overwrite each other.
+
+    character(len=*), intent(in):: NameFile
+    integer, intent(in):: nStep
+
+    ! Plot data in s and in mu
+    real:: PlotS_VI(4,nS), PlotMu_VI(2,nMu)
+    !--------------------------------------------------------------------------
+    PlotS_VI(1:2,:) = DistS_VI/DeltaS
+    PlotS_VI(3:4,:) = Band_VI
+    PlotMu_VI = DistMu_VI/DeltaMu
+    call save_plot_file(NameFile=NameFile//'.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
+         ': dN/(N0*ds) (f, exact f), f of 10 MeV in the last mu cell'// &
+         ' (f, exact f); s in au, t in h', &
+         NameVarIn='s G GExact fBand fBandExact EBand', &
+         ParamIn_I=[Energy_I(iBand)], Coord1In_I=SCell_I, &
+         VarIn_VI=PlotS_VI)
+    call save_plot_file(NameFile=NameFile//'_mu.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
+         ': dN/(N0*dmu) (f, exact f); t in h', &
+         NameVarIn='mu G GExact', Coord1In_I=MuCell_I, VarIn_VI=PlotMu_VI)
+
+  end subroutine save_files
+  !============================================================================
+  subroutine print_tables(nStep_I, Result_VI, RefL1Run_I, RefL1sRun_I)
+
+    ! Processor 0: four tables with one row per run (nStep_I steps):
+    ! wall time, step, Courant number, N/N0 - 1 and min f; L1 and L1_s
+    ! with their reference values RefL1Run_I and RefL1sRun_I, and L1_mu;
+    ! A1 and <E>/<E0>; the width of the 10 MeV pulse and the part below s0
+
+    integer, intent(in):: nStep_I(:)
+    real, intent(in):: Result_VI(:,:), RefL1Run_I(:), RefL1sRun_I(:)
+
+    integer:: iRun
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    write(*,'(a)') ' nMu nStep wall[s]  dt[s] max C    N/N0-1     exact'// &
+         '     min f'
+    do iRun = 1, size(nStep_I)
+       write(*,'(i4,i6,f8.1,f7.3,f6.3,2f10.6,es10.2)') nMu, &
+            nStep_I(iRun), Result_VI(16,iRun), 3600*tFinal/nStep_I(iRun), &
+            Result_VI(15,iRun), Result_VI(1:2,iRun), Result_VI(14,iRun)
+    end do
+    write(*,'(a)') ' nMu nStep       L1   ref L1      L1_s  ref L1_s'// &
+         '     L1_mu'
+    do iRun = 1, size(nStep_I)
+       write(*,'(i4,i6,2f9.5,3es10.3)') nMu, nStep_I(iRun), &
+            Result_VI(3,iRun), RefL1Run_I(iRun), Result_VI(4,iRun), &
+            RefL1sRun_I(iRun), Result_VI(5,iRun)
+    end do
+    write(*,'(a)') ' nMu nStep        A1     exact  <E>/<E0>     exact'
+    do iRun = 1, size(nStep_I)
+       write(*,'(i4,i6,4f10.6)') nMu, nStep_I(iRun), Result_VI(6:9,iRun)
+    end do
+    write(*,'(a)') ' nMu nStep  width[au]     exact  below s0     exact'
+    do iRun = 1, size(nStep_I)
+       write(*,'(i4,i6,f11.5,f10.5,2f10.5)') nMu, nStep_I(iRun), &
+            Result_VI(10:13,iRun)
+    end do
+    write(*,'(a)') ' exact f: f0 at s - mu*v*t averaged over each cell;'// &
+         ' width: rms width in s'
+    write(*,'(a)') ' of 10 MeV f in the last mu cell; below s0: part of'// &
+         ' the protons on the grid'
+
+  end subroutine print_tables
+  !============================================================================
+  subroutine check_streaming(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I)
+
+    ! PASS (every run): min f >= 0, |N/N0 - NExact/N0| <= TolNumber, and L1
+    ! and L1_s within the relative tolerances TolL1 and TolL1s of the
+    ! reference values RefL1Run_I and RefL1sRun_I. Processor 0 prints the
+    ! tolerances and NameTest: PASS or FAIL.
+
+    character(len=*), intent(in):: NameTest
+    real, intent(in):: Result_VI(:,:), RefL1Run_I(:), RefL1sRun_I(:)
+
+    logical:: IsPass
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    IsPass = all(Result_VI(14,:) >= 0.0) .and. &
+         all(abs(Result_VI(1,:) - Result_VI(2,:)) <= TolNumber) .and. &
+         all(abs(Result_VI(3,:)/RefL1Run_I - 1) <= TolL1) .and. &
+         all(abs(Result_VI(4,:)/RefL1sRun_I - 1) <= TolL1s)
+    write(*,'(a,es8.1,a)') ' tolerances: min f >= 0, |N/N0 - exact| <=', &
+         TolNumber, ','
+    write(*,'(2(a,f5.2))') ' |L1/ref L1 - 1| <=', TolL1, &
+         ', |L1_s/ref L1_s - 1| <=', TolL1s
+    if(IsPass)then
+       write(*,'(a)') NameTest//': PASS'
+    else
+       write(*,'(a)') NameTest//': FAIL'
+    end if
+
+  end subroutine check_streaming
+  !============================================================================
+  real function rms_width(Distr_I)
+
+    ! Root-mean-square width in s of the profile Distr_I (size nS)
+
+    real, intent(in):: Distr_I(:)
+
+    real:: sMean
+    !--------------------------------------------------------------------------
+    sMean = sum(Distr_I*SCell_I)/sum(Distr_I)
+    rms_width = sqrt(sum(Distr_I*(SCell_I - sMean)**2)/sum(Distr_I))
+
+  end function rms_width
+  !============================================================================
+  real function spectrum(p)
+
+    ! S(p) = exp(1 - 1/(1 - z**2)), z = ln(p)/WidthLnP (0 for |z| >= 1)
+
+    real, intent(in):: p
+
+    real:: z2
+    !--------------------------------------------------------------------------
+    z2 = (log(p)/WidthLnP)**2
+    spectrum = 0.0
+    if(z2 < 1.0) spectrum = exp_cut(1/(1 - z2) - 1)
+
+  end function spectrum
+  !============================================================================
+  elemental real function exp_cut(x)
+
+    ! exp(-x), and 0 for x > ExpMax (no underflow)
+
+    real, intent(in):: x
+    !--------------------------------------------------------------------------
+    exp_cut = 0.0
+    if(x <= ExpMax) exp_cut = exp(-x)
+
+  end function exp_cut
+  !============================================================================
+  real function speed(p)
+
+    ! Proton speed (au/h) at the momentum p (units of p10)
+
+    real, intent(in):: p
+    !--------------------------------------------------------------------------
+    speed = cLight*p*p10/sqrt(1 + (p*p10)**2)
+
+  end function speed
+  !============================================================================
+  real function kinetic(p)
+
+    ! Kinetic energy (MeV) of a proton at the momentum p (units of p10)
+
+    real, intent(in):: p
+    !--------------------------------------------------------------------------
+    kinetic = cRestMeV*(p*p10)**2/(sqrt(1 + (p*p10)**2) + 1)
+
+  end function kinetic
+  !============================================================================
+  subroutine gauss_legendre(n, x_I, w_I)
+
+    ! Nodes x_I (ascending) and weights w_I of the n-point Gauss-Legendre
+    ! rule on [-1,1]: Newton iterations for the roots of P_n
+
+    integer, intent(in):: n
+    real, intent(out):: x_I(n), w_I(n)
+
+    real:: z, zOld, p1, p2, p3, DpDz
+    integer:: i, j, iIter
+    !--------------------------------------------------------------------------
+    do i = 1, (n + 1)/2
+       z = cos(cPi*(i - 0.25)/(n + 0.5))
+       do iIter = 1, 100
+          ! P_n(z) by the recurrence j*P_j = (2j-1)*z*P_j-1 - (j-1)*P_j-2
+          p1 = 1.0; p2 = 0.0
+          do j = 1, n
+             p3 = p2; p2 = p1
+             p1 = ((2*j - 1)*z*p2 - (j - 1)*p3)/j
+          end do
+          DpDz = n*(z*p1 - p2)/(z**2 - 1)
+          zOld = z
+          z = zOld - p1/DpDz
+          if(abs(z - zOld) <= 1e-15) EXIT
+       end do
+       x_I(i) = -z; x_I(n+1-i) = z
+       w_I(i) = 2/((1 - z**2)*DpDz**2); w_I(n+1-i) = w_I(i)
+    end do
+
+  end subroutine gauss_legendre
+  !============================================================================
+end module ModTestTransport
+!==============================================================================
 program test_transport
 
   use ModTestDperp, ONLY: test_UniSphere3d, test_R2Sphere3d, &
@@ -3936,6 +4839,8 @@ program test_transport
        test_DriftRadial3d, test_DriftLine3d
   use ModTestAcceleration, ONLY: test_FocusedBetatron, test_FocusedFermi, &
        test_FocusedIsoCompression
+  use ModTestTransport, ONLY: test_FocusedStreamingStep, &
+       test_FocusedStreamingMu96
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -4002,11 +4907,27 @@ program test_transport
      call test_FocusedFermi
   case('focused_isocomp')
      call test_FocusedIsoCompression
+  case('focused_stream')
+     ! All tests of ModTestTransport in the fast size (not in the run
+     ! without a test name: about 10 to 20 s on 1 processor)
+     call test_FocusedStreamingStep
+     call test_FocusedStreamingMu96
+  case('focused_stream_step')
+     call test_FocusedStreamingStep
+  case('focused_stream_mu96')
+     call test_FocusedStreamingMu96
+  case('focused_stream_full')
+     ! All tests of ModTestTransport in the full size (about 4 to 10 min
+     ! on 4 processors)
+     call test_FocusedStreamingStep(IsFullIn=.true.)
+     call test_FocusedStreamingMu96(IsFullIn=.true.)
   case default
      call CON_stop('test_transport: unknown test '//trim(NameTest)// &
           '; use dperp, unisphere3d, r2sphere3d, line2sphere3d, drift, '// &
           'driftrotation, driftuniform, driftradial, driftline, '// &
-          'focused_acce, focused_betatron, focused_fermi or focused_isocomp')
+          'focused_acce, focused_betatron, focused_fermi, '// &
+          'focused_isocomp, focused_stream, focused_stream_step, '// &
+          'focused_stream_mu96 or focused_stream_full')
   end select
 
   call MPI_finalize(iError)
