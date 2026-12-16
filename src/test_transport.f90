@@ -25,19 +25,27 @@
 !                   inflow boundaries)
 !                   test_DriftLine3d     (the rotation with f on radial
 !                   field lines, coupled with the uniform grid)
+!   ModTestAcceleration  acceleration by the compression of a flux tube
+!                   (explicit Poisson bracket scheme, one plasma element):
+!                   test_FocusedBetatron (transverse compression, betatron)
+!                   test_FocusedFermi (parallel compression)
+!                   test_FocusedIsoCompression (isotropic compression, control)
 !   ModTestFocused  focused transport along the field lines (later)
 ! Each test is one subroutine that contains its own helper routines (the
 ! tests of ModTestDrift also share four routines of the module).
 ! Usage: ./test_transport.exe [NameTest]; without NameTest all tests run.
 ! NameTest is not case sensitive: the name of one test without test_
 ! (e.g. R2Sphere3d or DriftRotation3d; the drift tests also without 3d,
-! e.g. DriftRotation), dperp for all tests of ModTestDperp, or drift for
-! all tests of ModTestDrift.
+! e.g. DriftRotation), dperp for all tests of ModTestDperp, drift for
+! all tests of ModTestDrift, focused_acce for all tests
+! of ModTestAcceleration, or focused_betatron, focused_fermi and
+! focused_isocomp for one of them.
 ! The program runs on 1 or more MPI processors, e.g.
 !   mpirun -np 4 ./test_transport.exe dperp
 ! and the results do not depend on the number of processors.
 ! Each test prints its error norms; the Dperp tests also write
-! test_<name>*.out files, and the drift tests print PASS or FAIL.
+! test_<name>*.out files, the drift tests print PASS or FAIL, and the
+! acceleration tests do both.
 !==============================================================================
 module ModTestDperp
 
@@ -3572,12 +3580,362 @@ contains
   !============================================================================
 end module ModTestDrift
 !==============================================================================
+module ModTestAcceleration
+
+  ! Tests of the acceleration by the compression of a magnetic flux tube:
+  ! explicit of ModPoissonBracket on one plasma element, with no streaming,
+  ! focusing or scattering. The length a_par and the radius a_perp of the
+  ! tube (relative to t = 0) follow a = 1 + hCompress*t, so B ~ a_perp**-2
+  ! and rho ~ 1/(a_par*a_perp**2), and the particles keep p_par*a_par and
+  ! p_perp*a_perp:
+  ! - test_FocusedBetatron: transverse compression, a_perp = a, a_par = 1, the
+  !   betatron term (1 - mu**2)/2*DlnB/Dt: p_perp ~ 1/a, p_par is fixed
+  ! - test_FocusedFermi: parallel compression, a_par = a, a_perp = 1, the term
+  !   mu**2*Dln(rho/B)/Dt: p_par ~ 1/a, p_perp is fixed
+  ! - test_FocusedIsoCompression: isotropic compression (the control), a_par =
+  !   a_perp = a, both terms: p ~ 1/a, mu is fixed
+  ! f is constant along the characteristics, f(p,mu,t) = f0(p0,mu0) with
+  ! p0 = p*sqrt(a_par**2*mu**2 + a_perp**2*(1 - mu**2)), mu0 = a_par*p*mu/p0,
+  ! and for E = p**2/2 and <mu0**2> = 1/3 the mean energy is
+  ! <E>/<E0> = (a_par**-2 + 2*a_perp**-2)/3 (11/6, 17/12, 9/4 at a = 2/3).
+  ! The setup is that of the compression tests of the focused transport
+  ! report (Section 3): p in units of p_*, f0 = S(p)*(1 + 0.6*mu),
+  ! S = exp(1 - 1/(1 - z**2)), z = ln(p)/0.7.
+  !
+  ! Scheme in (q = p**3/3, mu), with the volume V ~ a_par*a_perp**2 of the
+  ! element (V = ds/B): dHamiltonian01_FX and dHamiltonian02_FY are minus
+  ! the time derivatives of H_tp = 3*mu**2*q*V and H_tmu = mu*(1 - mu**2)*V
+  ! integrated over the faces, and Hamiltonian12_N is H_pmu =
+  ! (3/2)*q*mu*(1 - mu**2)*V*DlnB/Dt = -Betatron*q*mu*(1 - mu**2)*dV/dt,
+  ! Betatron = 1.5 (transverse), 1 (isotropic) or 0 (parallel). dV/dt is the
+  ! divided difference of V over the step, so the increments are exact time
+  ! integrals over the step. One call of explicit per step, with the default
+  ! limiter of ModPoissonBracket (beta) and with the Koren limiter
+  ! (UseKoren = .true., as in the report). All processors run the same
+  ! tests; processor 0 prints the results and writes the files.
+
+  use ModPoissonBracket, ONLY: explicit, UseKoren
+  use ModPlotFile, ONLY: save_plot_file
+  use ModUtilities, ONLY: CON_stop
+  use SP_ModProc, ONLY: iProc
+
+  implicit none
+
+  private ! except
+
+  public:: test_FocusedBetatron       ! transverse compression (betatron)
+  public:: test_FocusedFermi          ! parallel compression
+  public:: test_FocusedIsoCompression ! isotropic compression (control)
+
+  ! a = 1 + hCompress*t from t = 0 to tFinal: a = 2/3 at tFinal
+  real, parameter:: hCompress = -1.0/3, tFinal = 1.0
+  ! Base grid: nPBase logarithmic cells in p from PMin to PMax, nMuBase
+  ! uniform cells in mu, nStepBase steps; the coarse grid has half of each
+  integer, parameter:: nPBase = 96, nMuBase = 48, nStepBase = 800
+  real, parameter:: PMin = 0.1, PMax = 4.0
+  ! Rows of the time history (every nStep/nHist steps)
+  integer, parameter:: nHist = 80
+  ! Limiters (UseKoren = .false. and .true.) and the suffix of their files
+  character(len=7), parameter:: NameLimiter_I(2) = ['beta   ', 'Koren  ']
+  character(len=6), parameter:: NameSuffix_I(2) = ['      ', '_Koren']
+  ! PASS: max |N/N0 - 1| <= TolNumber and min f >= 0 in all runs, and on
+  ! the base grid |relative error of <E>/<E0>| <= TolEnergy_I and the
+  ! relative L1 error of f <= TolL1_I (beta, Koren)
+  real, parameter:: TolNumber = 1e-12, TolEnergy_I(2) = [5e-3, 1e-3], &
+       TolL1_I(2) = [2e-2, 1e-2]
+  ! 4-point Gauss-Legendre rule on [-1,1] (cell averages of the exact f)
+  real, parameter:: xGauss_I(4) = [-sqrt(3.0/7 + 2.0/7*sqrt(1.2)), &
+       -sqrt(3.0/7 - 2.0/7*sqrt(1.2)), sqrt(3.0/7 - 2.0/7*sqrt(1.2)), &
+       sqrt(3.0/7 + 2.0/7*sqrt(1.2))]
+  real, parameter:: wGauss_I(4) = &
+       [18 - sqrt(30.0), 18 + sqrt(30.0), 18 + sqrt(30.0), 18 - sqrt(30.0)]/36
+
+contains
+  !============================================================================
+  subroutine test_FocusedBetatron
+    !--------------------------------------------------------------------------
+    call test_compression('test_FocusedBetatron', &
+         'transverse compression (betatron)', .false., .true.)
+
+  end subroutine test_FocusedBetatron
+  !============================================================================
+  subroutine test_FocusedFermi
+    !--------------------------------------------------------------------------
+    call test_compression('test_FocusedFermi', &
+         'parallel compression (Fermi)', .true., .false.)
+
+  end subroutine test_FocusedFermi
+  !============================================================================
+  subroutine test_FocusedIsoCompression
+    !--------------------------------------------------------------------------
+    call test_compression('test_FocusedIsoCompression', &
+         'isotropic compression (control)', .true., .true.)
+
+  end subroutine test_FocusedIsoCompression
+  !============================================================================
+  subroutine test_compression(NameTest, NameCompress, IsParallel, &
+       IsTransverse)
+
+    ! One compression with each limiter on the coarse and the base grid:
+    ! prints a banner, the setup, two tables (one row per run) and PASS or
+    ! FAIL. Files of the base grid (suffix _Koren for the Koren limiter):
+    !   <NameTest>.out       p, mu, f, exact f and f - exact f at tFinal
+    !   <NameTest>_hist.out  t, a, N/N0 - 1, <E>/<E0> (f, exact f and
+    !                        analytic) and A1 = 3*<mu> (f and exact f)
+
+    character(len=*), intent(in):: NameTest, NameCompress
+    ! True if the length (along B) or the radius of the tube contracts
+    logical, intent(in):: IsParallel, IsTransverse
+
+    ! For each grid and limiter: max |N/N0 - 1|, min f, <E>/<E0> of f and
+    ! of the exact f, A1 of f and of the exact f, relative L1 error of f
+    real:: Result_VII(7,2,2), aPar, aPerp
+    integer:: iGrid, iLimiter
+    logical:: IsPass
+    character(len=len(NameTest)+len(NameCompress)+2):: NameTitle
+    !--------------------------------------------------------------------------
+    aPar  = merge(1 + hCompress*tFinal, 1.0, IsParallel)
+    aPerp = merge(1 + hCompress*tFinal, 1.0, IsTransverse)
+    NameTitle = NameTest//': '//NameCompress
+    if(iProc == 0)then
+       write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+       write(*,'(a,f8.5,a)') ' a = 1 + h*t, h =', hCompress, &
+            ', t = 0 to 1; no streaming, focusing or scattering'
+       write(*,'(2(a,f7.4),a,i0)') ' at t = 1: a_par =', aPar, &
+            ', a_perp =', aPerp, ', V/V0 = a**', &
+            merge(1, 0, IsParallel) + merge(2, 0, IsTransverse)
+       write(*,'(a)') ' f0 = S(p)*(1 + 0.6*mu), S = exp(1 - 1/(1 - z**2)),'// &
+            ' z = ln(p)/0.7'
+       write(*,'(2(a,f4.1),a)') ' log cells in p =', PMin, ' to', PMax, &
+            ', uniform in mu, dt = 1/nStep: one call of'
+       write(*,'(a)') ' explicit per step, with the default (beta) and'// &
+            ' with the Koren limiter'
+    end if
+    do iLimiter = 1, 2
+       UseKoren = iLimiter == 2
+       do iGrid = 1, 2
+          call run_compression(nPBase*iGrid/2, nMuBase*iGrid/2, &
+               nStepBase*iGrid/2, IsParallel, IsTransverse, iGrid == 2, &
+               NameTest//trim(NameSuffix_I(iLimiter)), &
+               Result_VII(:,iGrid,iLimiter))
+       end do
+    end do
+    UseKoren = .false.
+    IsPass = all(Result_VII(1,:,:) <= TolNumber) .and. &
+         all(Result_VII(2,:,:) >= 0.0) .and. &
+         all(Result_VII(7,2,:) <= TolL1_I) .and. &
+         all(abs(Result_VII(3,2,:)/Result_VII(4,2,:) - 1) <= TolEnergy_I)
+    if(iProc /= 0) RETURN
+    write(*,'(a)') ' limiter nP nMu nStep max|dN/N0|     min f'// &
+         '  <E>/<E0>     exact  rel.error'
+    do iLimiter = 1, 2; do iGrid = 1, 2
+       write(*,'(1x,a7,i3,i4,i6,es11.2,es10.2,2f10.6,es11.2)') &
+            NameLimiter_I(iLimiter), nPBase*iGrid/2, nMuBase*iGrid/2, &
+            nStepBase*iGrid/2, Result_VII(1:4,iGrid,iLimiter), &
+            Result_VII(3,iGrid,iLimiter)/Result_VII(4,iGrid,iLimiter) - 1
+    end do; end do
+    write(*,'(a)') ' limiter nP nMu        A1  A1 exact   L1 error'// &
+         '  order(L1)'
+    do iLimiter = 1, 2
+       write(*,'(1x,a7,i3,i4,2f10.6,es11.3)') NameLimiter_I(iLimiter), &
+            nPBase/2, nMuBase/2, Result_VII(5:7,1,iLimiter)
+       write(*,'(1x,a7,i3,i4,2f10.6,es11.3,f11.2)') NameLimiter_I(iLimiter), &
+            nPBase, nMuBase, Result_VII(5:7,2,iLimiter), &
+            log(Result_VII(7,1,iLimiter)/Result_VII(7,2,iLimiter))/log(2.0)
+    end do
+    write(*,'(a)') ' exact f: f0 on the characteristics averaged'// &
+         ' over each cell; analytic'
+    write(*,'(a,f9.6)') ' <E>/<E0> = (a_par**-2 + 2*a_perp**-2)/3 =', &
+         (aPar**(-2) + 2*aPerp**(-2))/3
+    write(*,'(a,2es8.1,a)') ' tolerances, base grid, beta and'// &
+         ' Koren: |rel.error| <=', TolEnergy_I, ','
+    write(*,'(a,2es8.1,a,es8.1,a)') ' L1 <=', TolL1_I, &
+         '; all runs: max|dN/N0| <=', TolNumber, ', min f >= 0'
+    if(IsPass)then
+       write(*,'(a)') NameTest//': PASS'
+    else
+       write(*,'(a)') NameTest//': FAIL'
+    end if
+
+  end subroutine test_compression
+  !============================================================================
+  subroutine run_compression(nP, nMu, nStep, IsParallel, IsTransverse, &
+       DoSave, NameFile, Result_V)
+
+    ! One compression on the grid nP x nMu with nStep steps; Result_V as in
+    ! test_compression. The exact f is f0 on the characteristics averaged
+    ! over each cell (set_exact); its moments are the same sums as those of
+    ! f. If DoSave, processor 0 writes NameFile.out and NameFile_hist.out.
+
+    integer, intent(in):: nP, nMu, nStep
+    logical, intent(in):: IsParallel, IsTransverse, DoSave
+    character(len=*), intent(in):: NameFile
+    real, intent(out):: Result_V(7)
+
+    ! Faces in p, q = p**3/3 and mu with one ghost face at either end, the
+    ! widths in q and mu, the cell centers in p and mu, and the q-cell
+    ! averages of E = p**2/2
+    real:: PFace_I(-1:nP+1), Q_I(-1:nP+1), DeltaQ_I(0:nP+1), &
+         Mu_I(-1:nMu+1), DeltaMu, P_I(nP), MuCell_I(nMu), Energy_I(nP)
+    ! f with 2 layers of ghost cells (f = 0 in the ghost cells in q), its
+    ! change in one step, the exact f and the plot data at tFinal
+    real:: Distr_G(-1:nP+2,-1:nMu+2), Source_C(nP,nMu), Exact_C(nP,nMu), &
+         Plot_VII(3,nP,nMu)
+    ! Arguments of explicit (see the module header)
+    real:: Volume_G(0:nP+1,0:nMu+1), DVolumeDt_G(0:nP+1,0:nMu+1), &
+         dHamiltonian01_FX(-1:nP+1,0:nMu+1), &
+         dHamiltonian02_FY(0:nP+1,-1:nMu+1), &
+         Hamiltonian12_N(-1:nP+1,-1:nMu+1)
+    ! Time step, a at the start and the end of the step, V/V0 = a**nDim at
+    ! the start, dV/dt and the coefficient of Hamiltonian12_N
+    real:: Dt, DtIn, a0, a1, Volume0, DVolumeDt, Betatron
+    ! N, <E> and A1 of f at t = 0 and t, of the exact f at t, and the time
+    ! history (the variables of NameFile_hist.out)
+    real:: Moment0_I(3), Moment_I(3), MomentExact_I(3), Hist_VI(7,0:nHist)
+    integer:: nDim, i, j, k, iStep
+    character(len=*), parameter:: NameSub = 'run_compression'
+    !--------------------------------------------------------------------------
+    do i = -1, nP + 1
+       PFace_I(i) = PMin*(PMax/PMin)**(real(i)/nP)
+    end do
+    Q_I = PFace_I**3/3
+    DeltaQ_I = Q_I(0:nP+1) - Q_I(-1:nP)
+    P_I = sqrt(PFace_I(0:nP-1)*PFace_I(1:nP))
+    Energy_I = 0.3*(PFace_I(1:nP)**5 - PFace_I(0:nP-1)**5) &
+         /(PFace_I(1:nP)**3 - PFace_I(0:nP-1)**3)
+    DeltaMu = 2.0/nMu
+    do j = -1, nMu + 1
+       Mu_I(j) = -1 + j*DeltaMu
+    end do
+    Mu_I(0) = -1.0; Mu_I(nMu) = 1.0
+    MuCell_I = 0.5*(Mu_I(0:nMu-1) + Mu_I(1:nMu))
+    nDim = merge(1, 0, IsParallel) + merge(2, 0, IsTransverse)
+    Betatron = merge(3.0/nDim, 0.0, IsTransverse)
+    Dt = tFinal/nStep
+
+    ! f at t = 0: the exact cell averages
+    Distr_G = 0.0
+    call set_exact(1.0)
+    Distr_G(1:nP,1:nMu) = Exact_C
+    Moment0_I = moments(Exact_C, 1.0)
+    Hist_VI(:,0) = [1.0, 0.0, 1.0, 1.0, 1.0, Moment0_I(3), Moment0_I(3)]
+    Result_V(1:2) = [0.0, minval(Exact_C)]
+    do iStep = 1, nStep
+       a0 = 1 + hCompress*(iStep - 1)*Dt
+       a1 = 1 + hCompress*iStep*Dt
+       Volume0 = a0**nDim
+       ! dV/dt = (a1**nDim - a0**nDim)/Dt
+       DVolumeDt = hCompress*sum([(a0**(nDim-1-k)*a1**k, k = 0, nDim-1)])
+       ! Mirror images beyond mu = -1 and 1 (no flux through mu = -1 and 1)
+       Distr_G(:,0) = Distr_G(:,1); Distr_G(:,-1) = Distr_G(:,2)
+       Distr_G(:,nMu+1) = Distr_G(:,nMu); Distr_G(:,nMu+2) = Distr_G(:,nMu-1)
+       do j = 0, nMu + 1
+          Volume_G(:,j) = Volume0*DeltaQ_I*DeltaMu
+          DVolumeDt_G(:,j) = DVolumeDt*DeltaQ_I*DeltaMu
+          dHamiltonian01_FX(:,j) = -DVolumeDt*Q_I*(Mu_I(j)**3 - Mu_I(j-1)**3)
+       end do
+       do j = -1, nMu + 1
+          dHamiltonian02_FY(:,j) = -DVolumeDt*DeltaQ_I*Mu_I(j)*(1 - Mu_I(j)**2)
+          Hamiltonian12_N(:,j) = &
+               -Betatron*DVolumeDt*Q_I*Mu_I(j)*(1 - Mu_I(j)**2)
+       end do
+       DtIn = Dt
+       call explicit(nP, nMu, Distr_G, Volume_G, Source_C, &
+            Hamiltonian12_N=Hamiltonian12_N, &
+            dHamiltonian01_FX=dHamiltonian01_FX, &
+            dHamiltonian02_FY=dHamiltonian02_FY, &
+            DVolumeDt_G=DVolumeDt_G, DtIn=DtIn)
+       if(DtIn < Dt) call CON_stop(NameSub//': explicit reduced Dt (CFL)')
+       Distr_G(1:nP,1:nMu) = Distr_G(1:nP,1:nMu) + Source_C
+       Moment_I = moments(Distr_G(1:nP,1:nMu), a1**nDim)
+       Result_V(1) = max(Result_V(1), abs(Moment_I(1)/Moment0_I(1) - 1))
+       Result_V(2) = min(Result_V(2), minval(Distr_G(1:nP,1:nMu)))
+       if(mod(iStep*nHist, nStep) /= 0) CYCLE
+       ! A row of the time history; at the last step Exact_C is at tFinal
+       call set_exact(a1)
+       MomentExact_I = moments(Exact_C, a1**nDim)
+       Hist_VI(:,iStep*nHist/nStep) = [a1, Moment_I(1)/Moment0_I(1) - 1, &
+            Moment_I(2)/Moment0_I(2), MomentExact_I(2)/Moment0_I(2), &
+            (merge(a1, 1.0, IsParallel)**(-2) &
+            + 2*merge(a1, 1.0, IsTransverse)**(-2))/3, &
+            Moment_I(3), MomentExact_I(3)]
+    end do
+    Result_V(3:7) = [Hist_VI(3:4,nHist), Hist_VI(6:7,nHist), &
+         sum(matmul(DeltaQ_I(1:nP), abs(Distr_G(1:nP,1:nMu) - Exact_C))) &
+         /sum(matmul(DeltaQ_I(1:nP), Exact_C))]
+
+    if(.not.DoSave .or. iProc /= 0) RETURN
+    Plot_VII(1,:,:) = Distr_G(1:nP,1:nMu)
+    Plot_VII(2,:,:) = Exact_C
+    Plot_VII(3,:,:) = Distr_G(1:nP,1:nMu) - Exact_C
+    call save_plot_file(NameFile=NameFile//'.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
+         ': f, exact f and f - exact f at t = 1, p in p_*', &
+         NameVarIn='p mu f fExact Error aPar aPerp', ParamIn_I= &
+         [merge(a1, 1.0, IsParallel), merge(a1, 1.0, IsTransverse)], &
+         Coord1In_I=P_I, Coord2In_I=MuCell_I, VarIn_VII=Plot_VII)
+    call save_plot_file(NameFile=NameFile//'_hist.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
+         ': a, N/N0-1, <E>/<E0> (f, exact f, analytic), A1 (f, exact f)', &
+         NameVarIn='t a dN E Eexact Eanalytic A1 A1exact', &
+         Coord1In_I=[(k*tFinal/nHist, k = 0, nHist)], VarIn_VI=Hist_VI)
+
+  contains
+    !==========================================================================
+    function moments(Distr_C, Volume) result(Moment_I)
+
+      ! N = sum(f*DeltaQ*DeltaMu*Volume), <E> and A1 = 3*<mu> (mu at the
+      ! cell centers) of Distr_C
+
+      real, intent(in):: Distr_C(:,:), Volume
+      real:: Moment_I(3)
+
+      real:: Sum_I(nMu)
+      !------------------------------------------------------------------------
+      Sum_I = matmul(DeltaQ_I(1:nP), Distr_C)
+      Moment_I = [sum(Sum_I)*DeltaMu*Volume, &
+           sum(matmul(DeltaQ_I(1:nP)*Energy_I, Distr_C))/sum(Sum_I), &
+           3*sum(Sum_I*MuCell_I)/sum(Sum_I)]
+
+    end function moments
+    !==========================================================================
+    subroutine set_exact(a)
+
+      ! Exact_C: the exact f at the time of a, averaged over each cell with
+      ! the 4-point Gauss-Legendre rule in q and in mu
+
+      real, intent(in):: a
+
+      real:: aPar, aPerp, p, Mu, p0, z2
+      integer:: i, j, k, l
+      !------------------------------------------------------------------------
+      aPar  = merge(a, 1.0, IsParallel)
+      aPerp = merge(a, 1.0, IsTransverse)
+      Exact_C = 0.0
+      do j = 1, nMu; do i = 1, nP; do l = 1, 4; do k = 1, 4
+         p  = (1.5*(Q_I(i-1) + Q_I(i) + DeltaQ_I(i)*xGauss_I(k)))**(1.0/3)
+         Mu = 0.5*(Mu_I(j-1) + Mu_I(j) + DeltaMu*xGauss_I(l))
+         p0 = p*sqrt((aPar*Mu)**2 + aPerp**2*(1 - Mu**2))
+         ! f0(p0,mu0) = S(p0)*(1 + 0.6*mu0), z = ln(p0)/0.7; S < 1e-43 is 0
+         z2 = (log(p0)/0.7)**2
+         if(z2 < 0.99) Exact_C(i,j) = Exact_C(i,j) + 0.25*wGauss_I(k) &
+              *wGauss_I(l)*exp(1 - 1/(1 - z2))*(1 + 0.6*aPar*p*Mu/p0)
+      end do; end do; end do; end do
+
+    end subroutine set_exact
+    !==========================================================================
+  end subroutine run_compression
+  !============================================================================
+end module ModTestAcceleration
+!==============================================================================
 program test_transport
 
   use ModTestDperp, ONLY: test_UniSphere3d, test_R2Sphere3d, &
        test_Line2Sphere3d
   use ModTestDrift, ONLY: test_DriftRotation3d, test_DriftUniform3d, &
        test_DriftRadial3d, test_DriftLine3d
+  use ModTestAcceleration, ONLY: test_FocusedBetatron, test_FocusedFermi, &
+       test_FocusedIsoCompression
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -3597,7 +3955,7 @@ program test_transport
   call lower_case(NameTest)
   select case(NameTest)
   case('')
-     ! All tests of ModTestDperp, then all tests of ModTestDrift
+     ! All tests of ModTestDperp, ModTestDrift and ModTestAcceleration
      call test_UniSphere3d
      call test_R2Sphere3d
      call test_Line2Sphere3d
@@ -3605,6 +3963,9 @@ program test_transport
      call test_DriftUniform3d
      call test_DriftRadial3d
      call test_DriftLine3d
+     call test_FocusedBetatron
+     call test_FocusedFermi
+     call test_FocusedIsoCompression
   case('dperp')
      ! All tests of ModTestDperp
      call test_UniSphere3d
@@ -3630,10 +3991,22 @@ program test_transport
      call test_DriftRadial3d
   case('driftline', 'driftline3d')
      call test_DriftLine3d
+  case('focused_acce')
+     ! All tests of ModTestAcceleration
+     call test_FocusedBetatron
+     call test_FocusedFermi
+     call test_FocusedIsoCompression
+  case('focused_betatron')
+     call test_FocusedBetatron
+  case('focused_fermi')
+     call test_FocusedFermi
+  case('focused_isocomp')
+     call test_FocusedIsoCompression
   case default
      call CON_stop('test_transport: unknown test '//trim(NameTest)// &
           '; use dperp, unisphere3d, r2sphere3d, line2sphere3d, drift, '// &
-          'driftrotation, driftuniform, driftradial or driftline')
+          'driftrotation, driftuniform, driftradial, driftline, '// &
+          'focused_acce, focused_betatron, focused_fermi or focused_isocomp')
   end select
 
   call MPI_finalize(iError)

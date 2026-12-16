@@ -27,6 +27,8 @@ module ModPoissonBracket
   !PUBLIC MEMBER FUNCTION:
   public :: explicit
   public :: implicit2
+  ! Run-time switch of the limiter (see below)
+  public :: UseKoren
 
   ! If DtIn results in CFL>CflMax, the time step is reduced
   real, parameter :: CflMax = 0.990
@@ -37,7 +39,10 @@ module ModPoissonBracket
   ! where \delta^-f changes sign. With UseMinmodBeta=.false. the TVD
   ! property is proved only at infinitesimal timestep.
   logical, parameter ::  UseMinmodBeta  = .true.
-  logical, parameter ::  UseKoren = .false.
+  ! The Koren limiter, within the beta bound, instead of the beta-limiter:
+  ! a run-time switch (default .false.), which the compression tests of
+  ! test_transport.f90 (ModTestAcceleration) turn on
+  logical ::  UseKoren = .false.
   real, parameter :: cTol = 1.0e-14
 
 contains
