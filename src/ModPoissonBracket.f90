@@ -950,7 +950,7 @@ contains
           Ll_G(i,j) = DeltaMinusH
           M_G(i,j) = M_G(i,j) - Ll_G(i,j)
           SumDeltaHPlus_G(i,j) = SumDeltaHPlus_G(i,j) + &
-               max(0.0,-DeltaH_DG(1,i,j-1))
+               max(0.0,-DeltaH_DG(2,i,j-1))
        end do
     end do
     ! Add diffusion if needed
