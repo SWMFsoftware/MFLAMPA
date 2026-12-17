@@ -30,22 +30,39 @@
 !                   test_FocusedBetatron (transverse compression, betatron)
 !                   test_FocusedFermi (parallel compression)
 !                   test_FocusedIsoCompression (isotropic compression, control)
-!   ModTestFocused  focused transport along the field lines (later)
+!   ModTestTransport  focused transport of a proton pulse along a field
+!                   line (implicit2 of ModPoissonBracket), term by term:
+!                   test_FocusedStreamingStep (streaming in a uniform
+!                   tube, three time steps)
+!                   test_FocusedStreamingMu96 (the same, twice the cells
+!                   in mu)
+!                   test_FocusedFocusingStep (streaming and focusing on
+!                   the Parker spiral, two time steps, then focusing off)
+!                   test_FocusedFocusingMu96 (streaming and focusing,
+!                   twice the cells in mu)
 ! Each test is one subroutine that contains its own helper routines (the
-! tests of ModTestDrift also share four routines of the module).
-! Usage: ./test_transport.exe [NameTest]; without NameTest all tests run.
+! tests of ModTestDrift also share four routines of the module, and those
+! of ModTestTransport share most of theirs).
+! Usage: ./test_transport.exe [NameTest]; without NameTest all tests of
+! ModTestDperp, ModTestDrift and ModTestAcceleration run.
 ! NameTest is not case sensitive: the name of one test without test_
 ! (e.g. R2Sphere3d or DriftRotation3d; the drift tests also without 3d,
 ! e.g. DriftRotation), dperp for all tests of ModTestDperp, drift for
 ! all tests of ModTestDrift, focused_acce for all tests
 ! of ModTestAcceleration, or focused_betatron, focused_fermi and
-! focused_isocomp for one of them.
+! focused_isocomp for one of them. The tests of ModTestTransport run in
+! a fast size (10 to 60 s on 1 processor) or in the full size (minutes
+! on 4 processors): focused_stream and focused_stream_full for the two
+! streaming tests (focused_stream_step and focused_stream_mu96 for one
+! of them, fast), focused_focus and focused_focus_full for the two
+! focusing tests (focused_focus_step and focused_focus_mu96 for one of
+! them, fast).
 ! The program runs on 1 or more MPI processors, e.g.
 !   mpirun -np 4 ./test_transport.exe dperp
 ! and the results do not depend on the number of processors.
 ! Each test prints its error norms; the Dperp tests also write
 ! test_<name>*.out files, the drift tests print PASS or FAIL, and the
-! acceleration tests do both.
+! acceleration and transport tests do both.
 !==============================================================================
 module ModTestDperp
 
@@ -3934,17 +3951,30 @@ module ModTestTransport
   ! field line: implicit2 of ModPoissonBracket (unchanged) for a proton
   ! pulse, against exact solutions. The series covers the focused
   ! transport equation term by term:
-  ! - streaming (this version): test_FocusedStreamingStep, three time
-  !   steps (convergence in Dt), and test_FocusedStreamingMu96, twice the
-  !   cells in mu (convergence in mu), each in a fast default size or, with
-  !   IsFullIn = .true., in the full size;
-  ! - focusing, scattering and cooling: planned, in later tests.
-  ! The tests share the size, the grids, the initial f, the sums,
-  ! diagnostics and norms and the output files. Each term has its own
-  ! subroutines, here set_streaming (its Hamiltonian function at the
-  ! nodes) and advance_streaming (the implicit step), and each test its
-  ! exact solution, here set_exact_streaming. A later term adds its own
-  ! Hamiltonian function or coefficient and a test subroutine.
+  ! 1. streaming in a uniform tube: test_FocusedStreamingStep, three time
+  !    steps (convergence in Dt), and test_FocusedStreamingMu96, twice the
+  !    cells in mu (convergence in mu);
+  ! 2. streaming and focusing on the Parker spiral:
+  !    test_FocusedFocusingStep, two time steps, then the first of them
+  !    with focusing switched off (the effect of focusing), and
+  !    test_FocusedFocusingMu96, twice the cells in mu;
+  ! 3. scattering and cooling: planned, in later tests.
+  ! Each test runs in a fast default size or, with IsFullIn = .true., in
+  ! the full size. The tests share the size, the grids, the initial f, the
+  ! runs (run_test, run_pulse), the sums, diagnostics and norms and the
+  ! output files. Each term has its own subroutines: for streaming,
+  ! set_streaming (the Hamiltonian function at the nodes),
+  ! advance_streaming (the implicit step) and set_exact_streaming (the
+  ! exact solution). Focusing needs no step of its own: on a field line
+  ! with varying B, the Hamiltonian function of streaming, divided by B,
+  ! also gives the focusing. The switch UseFocusing selects the field
+  ! line: .false. for the uniform tube (B = 1), .true. for the Parker
+  ! spiral. It sets 1/B at the nodes of the Hamiltonian function, the cell
+  ! volumes and the cell averages of f0 (set_grid_mu_s, set_parker_spiral;
+  ! in the uniform tube these factors are exactly 1, so the streaming
+  ! tests do not change), and the exact solution (set_exact_focusing). A
+  ! later term adds its own Hamiltonian function or coefficient and a test
+  ! subroutine.
   !
   ! Physics. The focused transport equation for the gyrotropic distribution
   ! f(s,p,mu,t) of particles with momentum p, speed v and pitch-angle
@@ -3955,46 +3985,93 @@ module ModTestTransport
   !
   ! with the focusing length L, 1/L = -dlnB/ds. The plasma terms are the
   ! advection with the solar wind and the adiabatic changes of p and mu
-  ! (cooling, betatron and Fermi terms, see ModTestAcceleration). The
-  ! streaming tests keep only the streaming term mu*v*df/ds:
-  ! - no focusing: B is constant along the line (a uniform tube, L = oo);
-  ! - no scattering: D_mumu = 0;
-  ! - no plasma terms: the plasma is at rest (u = 0).
-  ! Each particle keeps p and mu and moves the distance mu*v*t, so
+  ! (cooling, betatron and Fermi terms, see ModTestAcceleration). The tests
+  ! here have no scattering (D_mumu = 0) and no plasma terms (the plasma is
+  ! at rest, u = 0): each particle keeps p and v and moves along a
+  ! characteristic,
   !
-  !   f(s,p,mu,t) = f0(s - mu*v*t, p, mu)               (free streaming).
+  !   ds/dt = mu*v,   dmu/dt = (1 - mu**2)*v/(2*L),
   !
-  ! Nothing enters through the ends of the line: f0 = 0 below its inner end
-  ! SMin, and the particles that reach an end leave. This isolates the
-  ! streaming flux and its discretization: the protons that move toward
-  ! the Sun leave through the inner end (10.8% of all protons within
-  ! 0.125 h, 31.3% within 1 h), and the pulse spreads as protons of
-  ! different mu and v separate.
+  ! on which f is constant. Nothing enters through the ends of the line:
+  ! f0 = 0 below its inner end SMin, and the particles that reach an end
+  ! leave.
+  ! - Streaming: B is constant along the line (a uniform tube, L = oo), mu
+  !   is constant, and
+  !
+  !     f(s,p,mu,t) = f0(s - mu*v*t, p, mu)             (free streaming).
+  !
+  !   This isolates the streaming flux and its discretization: the protons
+  !   that move toward the Sun leave through the inner end (10.8% of all
+  !   protons within 0.125 h, 31.3% within 1 h), and the pulse spreads as
+  !   protons of different mu and v separate.
+  ! - Focusing: on the Parker spiral B falls outward (L > 0), so mu grows
+  !   along every characteristic, and (1 - mu**2)/B, the magnetic moment at
+  !   a fixed p, is constant on each. The protons that move outward form a
+  !   beam along the field (<mu> = 0.82 at 0.125 h; at 1 h 99.8% have
+  !   mu > 0.979, within the last of 48 or even of 96 cells in mu); those
+  !   that move toward the Sun are reflected where B has grown by
+  !   1/(1 - mu**2), so only those within 10 degrees of the field
+  !   (mu < -0.984 at s0) leave through the inner end (0.30% of all
+  !   protons, nearly all of them within 0.125 h). The cells in mu limit
+  !   the accuracy: the beam in the last cell streams at (1 - dmu/2)*v
+  !   (see set_streaming). With twice the cells in mu, L1 falls by almost
+  !   half in the fast size, where the beam spans a few cells; in the full
+  !   size L1_s falls by a factor of 4 (to 9.4e-3), but L1 grows by half
+  !   (to 0.138): the beam reaches mu = 0.979, the face between the last
+  !   two of 96 cells, late (where B has fallen by 24, for mu0 = 0), and
+  !   at 1 h 5.4% of the protons are still below it, 0.2% in the exact f.
+  !
+  ! Field line (UseFocusing). In a solar wind of speed u = 400 km/s from
+  ! the Sun rotating at Omega (sidereal period 25.38 d), the field line is
+  ! the Parker spiral: the angle psi between B and the radius has
+  ! tan(psi) = r/rc, rc = u/Omega = 0.933 au, B = B_r*sec(psi), and
+  ! B_r*r**2 is constant (here 1). With ds = sec(psi)*dr, the distance
+  ! along the line from the center of the Sun is
+  !
+  !   s = (r*sec(psi) + rc*asinh(r/rc))/2        (1.167 au at r = 1 au),
+  !
+  ! and
+  !
+  !   1/B = r**2*cos(psi),   int ds/B = int r**2 dr = d(r**3/3),
+  !   1/L = -dlnB/ds = cos(psi)*(1 + cos(psi)**2)/r,
+  !
+  ! so L = 0.050 au at the release (s0 = 0.1 au), 0.0088 au at the inner
+  ! end and 1.0 au at r = 1 au; B falls by a factor of 69 from s0 to
+  ! r = 1 au, and it is 32 times larger at the inner end than at s0. The
+  ! uniform tube has B = 1.
   !
   ! Sizes (set_size). Lengths in au, times in h, p in units of p10, the
   ! momentum of a 10 MeV proton. Both sizes have the same release, cells
-  ! in p and in s (0.005 au), time steps (3.6, 0.9 and 0.225 s) and
-  ! Courant numbers:
-  ! - full: 440 cells in s up to 2.2175 au, t = 0 to 1 h, 48 cells in mu
-  !   with 1000, 4000 and 16000 steps, and 96 cells in mu with 16000 steps;
-  ! - fast (the default): 80 cells in s up to 0.4175 au, t = 0 to 0.125 h,
-  !   16 cells in mu with 125, 500 and 2000 steps, and 32 cells in mu with
-  !   2000 steps: 1/132 of the cell updates of the full size. The pulse
-  !   spreads by mu*v*sqrt(Dt*t) from the time step and by v*dmu*t from
-  !   the cells in mu; with 1/8 of the time and cells in mu 3 times wider
-  !   (about sqrt(8)), the two keep about their ratio, so L1 behaves as in
-  !   the full size (smallest at the middle step), though smaller.
+  ! in p and in s (0.005 au), time steps and Courant numbers:
+  ! - full: 440 cells in s up to 2.2175 au, t = 0 to 1 h; streaming with
+  !   48 cells in mu and 1000, 4000 and 16000 steps (3.6, 0.9 and 0.225 s)
+  !   and 96 cells in mu with 16000 steps; focusing with 48 cells in mu
+  !   and 4000 and 16000 steps and 96 cells in mu with 16000 steps;
+  ! - fast (the default): 80 cells in s up to 0.4175 au, t = 0 to 0.125 h;
+  !   streaming with 16 cells in mu and 125, 500 and 2000 steps and 32
+  !   cells in mu with 2000 steps (1/132 of the cell updates of the full
+  !   size); focusing with 16 cells in mu and 500 and 2000 steps and 32
+  !   cells in mu with 2000 steps.
+  !   For streaming, the pulse spreads by mu*v*sqrt(Dt*t) from the time
+  !   step and by v*dmu*t from the cells in mu; with 1/8 of the time and
+  !   cells in mu 3 times wider (about sqrt(8)), the two keep about their
+  !   ratio, so L1 behaves as in the full size (smallest at the middle
+  !   step), though smaller. For focusing, B falls by a factor of 5 along
+  !   the path of a 10 MeV proton within 0.125 h, and by 67 within 1 h (to
+  !   r = 0.985 au), so the beam is still wide in the fast size (see
+  !   above).
   !
   ! The momentum cells with S > 0 are split among the processors. The sums
   ! of each momentum cell are reduced and added in a fixed order, so the
-  ! results do not depend on nProc. Processor 0 prints a few lines of
-  ! diagnostics during each run (show_progress), then the results
-  ! (print_tables, check_streaming), and writes the files of each run
-  ! (save_files).
+  ! results do not depend on nProc (for the exact solution of focusing,
+  ! see set_exact_focusing). Processor 0 prints a few lines of diagnostics
+  ! during each run (show_progress), then the results (print_tables,
+  ! check_runs), and writes the files of each run (save_files).
 
   use ModPoissonBracket, ONLY: implicit2, UseKoren
   use ModPlotFile, ONLY: save_plot_file
   use ModNumConst, ONLY: cPi
+  use ModKind, ONLY: Int8_
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
 
@@ -4004,6 +4081,8 @@ module ModTestTransport
 
   public:: test_FocusedStreamingStep ! three time steps
   public:: test_FocusedStreamingMu96 ! twice the cells in mu
+  public:: test_FocusedFocusingStep  ! focusing: two time steps, on/off
+  public:: test_FocusedFocusingMu96  ! focusing: twice the cells in mu
 
   ! Proton rest energy (MeV), speed of light (au/h) and p10 in units of
   ! m*c (the momentum of a 10 MeV proton)
@@ -4023,19 +4102,48 @@ module ModTestTransport
   ! s, the exact f in ln p and in mu
   integer, parameter:: nGaussP0 = 48, nGaussS0 = 12, nGaussP = 6, &
        nGaussMu = 8
+  ! Parker spiral: rc = u/Omega (au), where the angle between B and the
+  ! radius is 45 degrees, for u = 400 km/s (in au/h) and Omega (rad/h)
+  ! from the sidereal rotation period of the Sun, 25.38 d
+  real, parameter:: RSpiral = 400*3600/149597870.7/(2*cPi/(25.38*24))
+  ! Exact f with focusing (set_exact_focusing): the parcels of the release
+  ! (at least nParcelFast in the fast size, nParcelFull in the full size)
+  ! and the RK4 step in the path length v*t (au)
+  integer, parameter:: nParcelFast = 300000, nParcelFull = 2000000
+  real, parameter:: DeltaLength = 2e-3
   ! Reference values of L1 and L1_s of the runs of the Step test (three
   ! time steps) and of the Mu96 test. Full size: the same runs with an
-  ! implicit step that differs from implicit2 in the second limiter (the
-  ! face toward smaller s takes its own increment), in a positivity limit
-  ! of the corrections and in symmetric sweeps to a residual of 1e-12 (the
-  ! positivity limit acts only at 3.6 s). Fast size: these runs.
+  ! implicit step that differs from implicit2 in a positivity limit of the
+  ! corrections and in symmetric sweeps to a residual of 1e-12 (the
+  ! positivity limit acts only at 3.6 s); these runs agree with its L1 to
+  ! 2e-13 and with its L1_s to 1e-11 (relative). Fast size: these runs.
   real, parameter:: &
        RefL1Full_I(4)  = [0.21384, 0.10385, 0.12549, 0.08243], &
        RefL1sFull_I(4) = [7.0034e-3, 4.7649e-3, 4.6468e-3, 1.4465e-3], &
-       RefL1Fast_I(4)  = [0.04925, 0.02766, 0.02913, 0.02151], &
-       RefL1sFast_I(4) = [1.6311e-2, 4.6147e-3, 3.0110e-3, 2.8748e-3]
-  ! PASS: tolerances of L1 and L1_s relative to the reference values
-  real, parameter:: TolL1 = 0.02, TolL1s = 0.1
+       RefL1Fast_I(4)  = [0.04956, 0.02785, 0.02927, 0.02211], &
+       RefL1sFast_I(4) = [1.5839e-2, 4.4120e-3, 2.8052e-3, 2.5115e-3]
+  ! Reference values of L1 and L1_s of the two runs of the focusing Step
+  ! test and of the focusing Mu96 test. Full size, Step: the same runs
+  ! with the implicit step described above, against its own exact f: the
+  ! same lattice of parcels, summed at the path length of each of 4 nodes
+  ! per cell in ln p and with absolute weights (here 6 nodes, the sums
+  ! interpolated between the steps in v*t, and the weights scaled to the
+  ! particles of the initial f). With focusing its positivity limit acts
+  ! in nearly every step (from 0.016 h on at 0.9 s, from 0.043 h on at
+  ! 0.225 s). These runs give L1 = 0.08806 and 0.08990 and L1_s =
+  ! 3.9000e-2 and 3.8522e-2, within 0.02% of the references (TolL1 = 2%,
+  ! TolL1s = 10%). Full size, Mu96: this run, with no independent value:
+  ! the implicit step above ran 96 cells in mu only with 0.9 s (L1 =
+  ! 0.14290, L1_s = 1.2266e-2; this test with 0.9 s: 0.14278 and
+  ! 1.2262e-2). Fast size: these runs.
+  real, parameter:: &
+       RefL1FocusFull_I(3)  = [0.08807, 0.08989, 0.13779], &
+       RefL1sFocusFull_I(3) = [3.8999e-2, 3.8522e-2, 9.4236e-3], &
+       RefL1FocusFast_I(3)  = [0.11037, 0.11353, 0.06110], &
+       RefL1sFocusFast_I(3) = [1.5875e-2, 1.6350e-2, 1.2305e-2]
+  ! PASS: tolerances of L1 and L1_s relative to the reference values, and
+  ! of N/N0 with focusing relative to the exact outflow (see set_size)
+  real, parameter:: TolL1 = 0.02, TolL1s = 0.1, TolOutflow = 0.1
   ! Results of a run: N/N0 - 1 (f, exact f), L1, L1_s, L1_mu, A1 (f,
   ! exact f), <E>/<E0> (f, exact f), the width of the 10 MeV pulse (f,
   ! exact f), the part below s0 (f, exact f), min f, max Courant number
@@ -4044,7 +4152,8 @@ module ModTestTransport
 
   ! Size (set_size): full or fast, the number of cells in s, the outer end
   ! of the line (au), the end time (h), the tolerance of N/N0 (absolute)
-  ! for PASS, and the end time and the range in s as text for the printout
+  ! for PASS without focusing, and the end time and the range in s as text
+  ! for the printout
   logical:: IsFull = .false.
   integer:: nS = 0
   real:: SMax = 0.0, tFinal = 0.0, TolNumber = 0.0
@@ -4056,15 +4165,27 @@ module ModTestTransport
   ! The 10 MeV cell, the first and last cells with S > 0, and the first
   ! and last of them advanced by this processor
   integer:: iBand = 0, iPMin = 0, iPMax = 0, iFirst = 0, iLast = 0
+  ! Field line: .false. for the uniform tube (B = 1, the streaming tests),
+  ! .true. for the Parker spiral (focusing)
+  logical:: UseFocusing = .false.
   ! Grids in mu and s (set_grid_mu_s): cells in mu and the number of cells
   ! in s with centers below s0; the widths of the cells; the faces in mu
   ! (one ghost face at either end) and the cell centers in mu, the faces
   ! and centers in s, the cell averages of exp(-(s - s0)**2/(2*sigma**2))
-  ! and the cell volumes ds*dmu (B = 1, one layer of ghost cells)
+  ! (weight ds/B) and the cell volumes dmu*int(ds/B) (one layer of ghost
+  ! cells); r and 1/B at the faces in s (one ghost face at either end) and
+  ! int(ds/B)/ds of the cells in s (one ghost cell at either end), with
+  ! 1/B = 1 and int(ds/B)/ds = 1 in the uniform tube
   integer:: nMu = 0, nBelow = 0
   real:: DeltaMu = 0.0, DeltaS = 0.0
   real, allocatable:: Mu_I(:), MuCell_I(:), SFace_I(:), SCell_I(:), &
-       Pulse_I(:), Volume_G(:,:)
+       Pulse_I(:), Volume_G(:,:), RFace_I(:), Tube_I(:), RelVolume_I(:)
+  ! Exact f with focusing (set_exact_focusing): the cell averages for the
+  ! momentum cells of this processor at the times of the diagnostics, and
+  ! the cells in mu and in s and the times they are for
+  real, allocatable:: ExactFocus_CIII(:,:,:,:)
+  integer:: nMuExact = 0, nSExact = 0
+  real:: TimeExact_I(4) = -1.0
   ! Sums of each momentum cell (add_sums): V*f at t = 0, and at the time of
   ! the last sums V*f, V*fExact, V*|f - fExact| and V*|fExact|; V*f and
   ! V*fExact summed over mu (SumS) and over s (SumMu); f and exact f of the
@@ -4085,11 +4206,11 @@ contains
     !--------------------------------------------------------------------------
     call set_size(IsFullIn)
     if(IsFull)then
-       call test_streaming('test_FocusedStreamingStep', &
+       call run_test('test_FocusedStreamingStep', &
             'steps of 3.6, 0.9 and 0.225 s', 48, [1000, 4000, 16000], &
             RefL1Full_I(1:3), RefL1sFull_I(1:3))
     else
-       call test_streaming('test_FocusedStreamingStep', &
+       call run_test('test_FocusedStreamingStep', &
             'steps of 3.6, 0.9 and 0.225 s, fast size', 16, &
             [125, 500, 2000], RefL1Fast_I(1:3), RefL1sFast_I(1:3))
     end if
@@ -4105,24 +4226,81 @@ contains
     !--------------------------------------------------------------------------
     call set_size(IsFullIn)
     if(IsFull)then
-       call test_streaming('test_FocusedStreamingMu96', &
+       call run_test('test_FocusedStreamingMu96', &
             '96 cells in mu', 96, [16000], RefL1Full_I(4:4), &
             RefL1sFull_I(4:4))
     else
-       call test_streaming('test_FocusedStreamingMu96', &
+       call run_test('test_FocusedStreamingMu96', &
             '32 cells in mu, fast size (96 in the full size)', 32, [2000], &
             RefL1Fast_I(4:4), RefL1sFast_I(4:4))
     end if
 
   end subroutine test_FocusedStreamingMu96
   !============================================================================
+  subroutine test_FocusedFocusingStep(IsFullIn)
+
+    ! Streaming and focusing on the Parker spiral, steps of 0.9 and 0.225 s
+    ! with 16 cells in mu (fast) or 48 (IsFullIn = .true.), then the run
+    ! with 0.9 s once more with focusing switched off (the uniform tube,
+    ! as in the same run of test_FocusedStreamingStep): the effect of
+    ! focusing
+
+    logical, optional, intent(in):: IsFullIn
+    !--------------------------------------------------------------------------
+    call set_size(IsFullIn)
+    UseFocusing = .true.
+    if(IsFull)then
+       call run_test('test_FocusedFocusingStep', &
+            'steps of 0.9 and 0.225 s', 48, [4000, 16000], &
+            RefL1FocusFull_I(1:2), RefL1sFocusFull_I(1:2), &
+            [RefL1Full_I(2), RefL1sFull_I(2)])
+    else
+       call run_test('test_FocusedFocusingStep', &
+            'steps of 0.9 and 0.225 s, fast size', 16, [500, 2000], &
+            RefL1FocusFast_I(1:2), RefL1sFocusFast_I(1:2), &
+            [RefL1Fast_I(2), RefL1sFast_I(2)])
+    end if
+    UseFocusing = .false.
+
+  end subroutine test_FocusedFocusingStep
+  !============================================================================
+  subroutine test_FocusedFocusingMu96(IsFullIn)
+
+    ! Streaming and focusing with twice the cells in mu of the Step test
+    ! and its shorter step, 0.225 s: 32 cells in mu (fast) or 96 (IsFullIn
+    ! = .true.).
+
+    logical, optional, intent(in):: IsFullIn
+    !--------------------------------------------------------------------------
+    call set_size(IsFullIn)
+    UseFocusing = .true.
+    if(IsFull)then
+       call run_test('test_FocusedFocusingMu96', &
+            '96 cells in mu', 96, [16000], RefL1FocusFull_I(3:3), &
+            RefL1sFocusFull_I(3:3))
+    else
+       call run_test('test_FocusedFocusingMu96', &
+            '32 cells in mu, fast size (96 in the full size)', 32, [2000], &
+            RefL1FocusFast_I(3:3), RefL1sFocusFast_I(3:3))
+    end if
+    UseFocusing = .false.
+
+  end subroutine test_FocusedFocusingMu96
+  !============================================================================
   subroutine set_size(IsFullIn)
 
     ! The full size (IsFullIn = .true.) or the fast default: the line ends
-    ! at SMax after nS cells of 0.005 au, and the runs end at tFinal. The
-    ! error of N/N0, that of the outflow through the inner end, is up to
-    ! 1.3e-3 at 0.125 h (fast runs) and 1.7e-4 at 1 h (full runs), hence
-    ! the two tolerances TolNumber.
+    ! at SMax after nS cells of 0.005 au, and the runs end at tFinal. For
+    ! streaming, the error of N/N0, that of the outflow through the inner
+    ! end, is up to 1.0e-3 at 0.125 h (fast runs) and 1.2e-4 at 1 h (full
+    ! runs), hence the two tolerances TolNumber. With focusing only 0.3% of
+    ! the protons leave (2.96e-3 at 0.125 h, 3.04e-3 at 1 h), and TolNumber
+    ! would accept anything from 0.1% to 0.5% in the fast size. The runs
+    ! with focusing take TolOutflow instead, 10% of the exact outflow in
+    ! both sizes, a fixed part of the quantity tested: their errors are
+    ! 8.0e-6 (Step) and 1.12e-4 (Mu96) at 0.125 h, 1.42e-4 (Step) and
+    ! 1.71e-4 (Mu96) at 1 h, i.e. 0.3%, 3.8%, 4.7% and 5.6% of the outflow,
+    ! so the margins are 37, 2.6, 2.1 and 1.78.
 
     logical, optional, intent(in):: IsFullIn
     !--------------------------------------------------------------------------
@@ -4138,19 +4316,25 @@ contains
 
   end subroutine set_size
   !============================================================================
-  subroutine test_streaming(NameTest, NameCase, nMuIn, nStep_I, RefL1Run_I, &
-       RefL1sRun_I)
+  subroutine run_test(NameTest, NameCase, nMuIn, nStep_I, RefL1Run_I, &
+       RefL1sRun_I, RefOffIn_I)
 
     ! Runs on nMuIn cells in mu with nStep_I steps, in the size of
-    ! set_size: prints a banner and the setup, makes the runs, then prints
-    ! the tables (one row per run) and PASS or FAIL. RefL1Run_I and
-    ! RefL1sRun_I: the reference values of L1 and L1_s of the runs
+    ! set_size and on the field line of UseFocusing: prints a banner and
+    ! the setup, makes the runs, then prints the tables (one row per run)
+    ! and PASS or FAIL. RefL1Run_I and RefL1sRun_I: the reference values of
+    ! L1 and L1_s of the runs. If RefOffIn_I is present (with focusing):
+    ! one more run, with nStep_I(1) steps and focusing switched off, a
+    ! table of the effect of focusing, and RefOffIn_I, the reference values
+    ! of L1 and L1_s of that run, for PASS.
 
     character(len=*), intent(in):: NameTest, NameCase
     integer, intent(in):: nMuIn, nStep_I(:)
     real, intent(in):: RefL1Run_I(:), RefL1sRun_I(:)
+    real, optional, intent(in):: RefOffIn_I(2)
 
-    real:: Result_VI(nResult,size(nStep_I))
+    ! Results of the runs and of the run with focusing switched off
+    real:: Result_VI(nResult,size(nStep_I)), ResultOff_V(nResult)
     integer:: iRun
     character(len=12):: NameStep
     character(len=len(NameTest)+len(NameCase)+2):: NameTitle
@@ -4160,10 +4344,19 @@ contains
     NameTitle = NameTest//': '//NameCase
     if(iProc == 0)then
        write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
-       write(*,'(a)') ' streaming alone: uniform tube, no focusing,'// &
-            ' scattering or plasma terms;'
-       write(*,'(a)') ' exact f = f0(s - mu*v*t, p, mu), t = 0 to '// &
-            trim(NameTime)//', s in au, p in p10 (10 MeV)'
+       if(UseFocusing)then
+          write(*,'(a)') ' streaming and focusing: Parker spiral (rc ='// &
+               ' 0.933 au), no scattering or'
+          write(*,'(a)') ' plasma terms; exact f = f0 along ds/dt ='// &
+               ' mu*v, dmu/dt = (1 - mu**2)*v/(2*L),'
+          write(*,'(a)') ' 1/L = -dlnB/ds, from parcels; t = 0 to '// &
+               trim(NameTime)//', s in au, p in p10 (10 MeV)'
+       else
+          write(*,'(a)') ' streaming alone: uniform tube, no focusing,'// &
+               ' scattering or plasma terms;'
+          write(*,'(a)') ' exact f = f0(s - mu*v*t, p, mu), t = 0 to '// &
+               trim(NameTime)//', s in au, p in p10 (10 MeV)'
+       end if
        write(*,'(a)') ' f0 = S(p)*(1 + 0.6*mu)*exp(-(s - 0.1)**2/'// &
             '(2*0.02**2)),'
        write(*,'(a)') ' S = exp(1 - 1/(1 - z**2)), z = ln(p)/0.35;'// &
@@ -4176,21 +4369,47 @@ contains
     UseKoren = .true.
     do iRun = 1, size(nStep_I)
        write(NameStep,'(i0)') nStep_I(iRun)
-       call run_streaming(nStep_I(iRun), NameTest//'_'//trim(NameStep), &
+       call run_pulse(nStep_I(iRun), NameTest//'_'//trim(NameStep), &
             Result_VI(:,iRun))
     end do
+    if(present(RefOffIn_I))then
+       ! The first run once more in the uniform tube
+       UseFocusing = .false.
+       call set_grid_mu_s(nMuIn)
+       if(iProc == 0) write(*,'(a)') ' focusing switched off (uniform tube):'
+       write(NameStep,'(i0)') nStep_I(1)
+       call run_pulse(nStep_I(1), NameTest//'_'//trim(NameStep)//'_off', &
+            ResultOff_V)
+       ! Back to the Parker spiral and its grid
+       UseFocusing = .true.
+       call set_grid_mu_s(nMuIn)
+    end if
     UseKoren = .false.
     call print_tables(nStep_I, Result_VI, RefL1Run_I, RefL1sRun_I)
-    call check_streaming(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I)
+    if(present(RefOffIn_I))then
+       call print_effect(nStep_I(1), Result_VI(:,1), ResultOff_V, &
+            RefOffIn_I(1), RefOffIn_I(2))
+       call check_runs(NameTest, &
+            reshape([Result_VI, ResultOff_V], [nResult, size(nStep_I) + 1]), &
+            [RefL1Run_I, RefOffIn_I(1)], [RefL1sRun_I, RefOffIn_I(2)], &
+            size(nStep_I))
+    elseif(UseFocusing)then
+       call check_runs(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I, &
+            size(nStep_I))
+    else
+       call check_runs(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I)
+    end if
 
-  end subroutine test_streaming
+  end subroutine run_test
   !============================================================================
-  subroutine run_streaming(nStep, NameFile, Result_V)
+  subroutine run_pulse(nStep, NameFile, Result_V)
 
     ! One run with nStep steps to tFinal on the grids of set_momentum_grid
     ! and set_grid_mu_s; Result_V as described at nResult. Every quarter of
     ! the run, the exact solution, the sums and one line of diagnostics. If
-    ! iProc = 0, writes NameFile.out and NameFile_mu.out.
+    ! iProc = 0, writes NameFile.out and NameFile_mu.out. With focusing,
+    ! the exact solution at the times of the diagnostics is found before
+    ! the run (set_exact_focusing; not in the wall time of the run).
 
     integer, intent(in):: nStep
     character(len=*), intent(in):: NameFile
@@ -4201,12 +4420,26 @@ contains
     real, allocatable:: Distr_GI(:,:,:), Hamiltonian_NI(:,:,:)
     ! Exact cell averages of one momentum cell
     real:: Exact_C(nS,nMu)
+    ! The times of the diagnostics
+    real:: Time_I(4)
     real:: Dt, Time, CpuTime
     integer:: i, iStep
     !--------------------------------------------------------------------------
     allocate(Distr_GI(-1:nS+2,-1:nMu+2,iFirst:iLast), &
          Hamiltonian_NI(-1:nS+1,-1:nMu+1,iFirst:iLast))
     Dt = tFinal/nStep
+    if(UseFocusing)then
+       ! The first step at or after each quarter of the run, as below (with
+       ! fewer than 4 steps some quarters have none; their exact f, at
+       ! tFinal, is not used)
+       Time_I = tFinal
+       do iStep = 1, nStep
+          if(4*iStep/nStep == 4*(iStep - 1)/nStep) CYCLE
+          Time_I(4*iStep/nStep) = tFinal*iStep/nStep
+       end do
+       Time_I(4) = tFinal
+       call set_exact_focusing(Time_I)
+    end if
     call init_sums
     call MPI_barrier(iComm, iError)
     CpuTime = MPI_wtime()
@@ -4227,8 +4460,13 @@ contains
        Time = tFinal*iStep/nStep
        if(iStep == nStep) Time = tFinal
        do i = iFirst, iLast
-          call set_exact_streaming(i, Time, Exact_C)
-          call add_sums(i, Distr_GI(:,:,i), Exact_C)
+          if(UseFocusing)then
+             call add_sums(i, Distr_GI(:,:,i), &
+                  ExactFocus_CIII(:,:,4*iStep/nStep,i))
+          else
+             call set_exact_streaming(i, Time, Exact_C)
+             call add_sums(i, Distr_GI(:,:,i), Exact_C)
+          end if
        end do
        call show_progress(iStep, nStep, Time)
     end do
@@ -4238,7 +4476,7 @@ contains
     if(iProc == 0) call save_files(NameFile, nStep)
     deallocate(Distr_GI, Hamiltonian_NI)
 
-  end subroutine run_streaming
+  end subroutine run_pulse
   !============================================================================
   subroutine set_momentum_grid
 
@@ -4293,10 +4531,13 @@ contains
 
     ! Grids in mu (nMuIn uniform cells from -1 to 1, one ghost face at
     ! either end) and in s (nS cells of 0.005 au from SMin to SMax), the
-    ! cell volumes ds*dmu (B = 1) for implicit2, the cell averages in s of
-    ! the pulse exp(-(s - s0)**2/(2*sigma**2)), s0 = 0.1 au and sigma =
-    ! 0.02 au (Gauss-Legendre rule with nGaussS0 nodes), and nBelow, the
-    ! number of cells with centers below s0
+    ! field line of UseFocusing, the cell volumes dmu*int(ds/B) for
+    ! implicit2, the cell averages in s of the pulse
+    ! exp(-(s - s0)**2/(2*sigma**2)), s0 = 0.1 au and sigma = 0.02 au
+    ! (Gauss-Legendre rule with nGaussS0 nodes), and nBelow, the number of
+    ! cells with centers below s0. In the uniform tube (B = 1) the volumes
+    ! are ds*dmu and the averages are over ds; on the Parker spiral, see
+    ! set_parker_spiral.
 
     integer, intent(in):: nMuIn
 
@@ -4306,9 +4547,10 @@ contains
     !--------------------------------------------------------------------------
     nMu = nMuIn
     if(allocated(Mu_I)) deallocate(Mu_I, MuCell_I, SFace_I, SCell_I, &
-         Pulse_I, Volume_G)
+         Pulse_I, Volume_G, RFace_I, Tube_I, RelVolume_I)
     allocate(Mu_I(-1:nMu+1), MuCell_I(nMu), SFace_I(0:nS), SCell_I(nS), &
-         Pulse_I(nS), Volume_G(0:nS+1,0:nMu+1))
+         Pulse_I(nS), Volume_G(0:nS+1,0:nMu+1), RFace_I(-1:nS+1), &
+         Tube_I(-1:nS+1), RelVolume_I(0:nS+1))
     DeltaMu = 2.0/nMu
     do j = -1, nMu + 1
        Mu_I(j) = -1 + j*DeltaMu
@@ -4320,21 +4562,73 @@ contains
        SFace_I(k) = SMin + k*DeltaS
     end do
     SCell_I = 0.5*(SFace_I(0:nS-1) + SFace_I(1:nS))
-    Volume_G = DeltaS*DeltaMu
     call gauss_legendre(nGaussS0, x_I, w_I)
-    do k = 1, nS
-       Pulse_I(k) = 0.5*sum(w_I*exp_cut(0.5*((SCell_I(k) &
-            + 0.5*DeltaS*x_I - sRelease)/Sigma)**2))
+    if(UseFocusing)then
+       call set_parker_spiral(x_I, w_I)
+    else
+       RFace_I = 0.0; Tube_I = 1.0; RelVolume_I = 1.0
+       do k = 1, nS
+          Pulse_I(k) = 0.5*sum(w_I*exp_cut(0.5*((SCell_I(k) &
+               + 0.5*DeltaS*x_I - sRelease)/Sigma)**2))
+       end do
+    end if
+    do k = 0, nS + 1
+       Volume_G(k,:) = DeltaS*DeltaMu*RelVolume_I(k)
     end do
     nBelow = count(SCell_I < sRelease - 0.25*DeltaS)
 
   end subroutine set_grid_mu_s
   !============================================================================
+  subroutine set_parker_spiral(x_I, w_I)
+
+    ! The Parker spiral (UseFocusing = .true.; see the module header):
+    ! - r at the faces in s, with one ghost face at either end, from
+    !   s = (r*sec(psi) + rc*asinh(r/rc))/2 (function radius), and
+    !   1/B = r**2*cos(psi) there (function tube), for the Hamiltonian
+    !   function at the nodes (set_streaming);
+    ! - the cell volumes in s, int(ds/B) = d(r**3/3), divided by ds, with
+    !   one ghost cell at either end (implicit2 needs the volumes of the
+    !   ghost cells): 4.0e-4 in the first cell, 0.149 in the last one of the
+    !   fast size and 1.30 in the last one of the full size;
+    ! - the cell averages of the pulse with the weight ds/B, the volume of
+    !   the phase space per unit flux: int(exp(...)*ds/B)/int(ds/B) by the
+    !   Gauss-Legendre rule with the nodes x_I and weights w_I (on [-1,1]).
+    ! The volumes and the nodes of the Hamiltonian function use the same B,
+    ! which makes the discrete speeds right: in s, mu_j*v times the ratio
+    ! of 1/B at the face to its average over the cell (1 to within the
+    ! change of B across the cell); in mu, (1 - mu**2)*v/(2*L) averaged
+    ! over the cell with the weight ds/B. (Any volumes would keep a uniform
+    ! f uniform: the increments of H around a cell add up to 0.)
+
+    real, intent(in):: x_I(nGaussS0), w_I(nGaussS0)
+
+    ! Gauss-Legendre weights times 1/B at the nodes
+    real:: Weight_I(nGaussS0)
+    integer:: k, l
+    !--------------------------------------------------------------------------
+    do k = -1, nS + 1
+       RFace_I(k) = radius(SMin + k*DeltaS)
+       Tube_I(k) = tube(RFace_I(k))
+    end do
+    do k = 0, nS + 1
+       RelVolume_I(k) = (RFace_I(k)**3 - RFace_I(k-1)**3)/(3*DeltaS)
+    end do
+    do k = 1, nS
+       do l = 1, nGaussS0
+          Weight_I(l) = w_I(l)*tube(radius(SCell_I(k) + 0.5*DeltaS*x_I(l)))
+       end do
+       Pulse_I(k) = 0.5*sum(Weight_I*exp_cut(0.5*((SCell_I(k) &
+            + 0.5*DeltaS*x_I - sRelease)/Sigma)**2))/RelVolume_I(k)
+    end do
+
+  end subroutine set_parker_spiral
+  !============================================================================
   subroutine set_initial_f(iP, Distr_G)
 
     ! f of the momentum cell iP at t = 0: the cell averages of
     !   f0 = S(p)*(1 + 0.6*mu)*exp(-(s - s0)**2/(2*sigma**2))
-    ! (the factor 1 + 0.6*mu is linear: its value at the cell center), plus
+    ! (weight ds/B in s, see set_grid_mu_s; the factor 1 + 0.6*mu is
+    ! linear: its value at the cell center), plus
     ! cFloor = 1e-30 in every physical cell, so that no value underflows
     ! (the tails of the pulse would; NAG reports underflows when the run
     ! ends); the floor changes no printed digit and the files by less than
@@ -4370,7 +4664,8 @@ contains
   !============================================================================
   subroutine set_streaming(iP, Hamiltonian_N)
 
-    ! The streaming term of the momentum cell iP: -H_mus at the nodes.
+    ! The streaming and focusing terms of the momentum cell iP: -H_mus at
+    ! the nodes.
     !
     ! Poisson bracket form. Per unit magnetic flux, the phase volume of a
     ! flux tube is dV = (ds/B)*d(p**3/3)*dmu. With the Hamiltonian function
@@ -4387,20 +4682,26 @@ contains
     ! cell it is a sum of fluxes f_face*deltaH, where deltaH, the difference
     ! of H between the two end nodes of the face, is the exact integral of
     ! the phase velocity across the face. H is given at the nodes
-    ! (s_k+1/2, mu_j+1/2), and for constant B:
+    ! (s_k+1/2, mu_j+1/2), with 1/B at the nodes from Tube_I (1 in the
+    ! uniform tube, r**2*cos(psi) on the Parker spiral):
     ! - s faces: deltaH = v/(2*B)*((mu_j+1/2)**2 - (mu_j-1/2)**2)
     !   = mu_j*v*dmu/B, with the cell center mu_j: all particles in one cell
     !   in mu move at the speed mu_j*v (the pulses of neighboring cells are
     !   v*dmu*t apart, 0.044 au after 1 h at 10 MeV with 48 cells, while
-    !   the exact f is sheared continuously across each cell);
-    ! - mu faces: deltaH ~ 1/B(s_k-1/2) - 1/B(s_k+1/2) = 0, no focusing.
-    ! With the cell volume V = ds*dmu/B, the cell averages obey
-    ! df_j,k/dt = -mu_j*v*(f_j,k+1/2 - f_j,k-1/2)/ds, the finite-volume form
-    ! of the streaming term. On a field line with varying B the same H also
-    ! gives the focusing; here only the constant B (= 1) switches it off.
-    ! implicit2 takes s as the first and mu as the second coordinate.
-    ! Swapping the coordinates changes the sign of the bracket, so the
-    ! nodes hold -H_mus.
+    !   the exact f is sheared continuously across each cell; with
+    !   focusing, the beam in the last cell moves at (1 - dmu/2)*v, 2.1%
+    !   slower than v with 48 cells, and trails the exact beam);
+    ! - mu faces: deltaH = (1 - (mu_j+1/2)**2)*v/2*(1/B(s_k+1/2) -
+    !   1/B(s_k-1/2)), the focusing: 0 in the uniform tube; on the Parker
+    !   spiral 1/B grows outward, so this flux goes toward larger mu in
+    !   every cell, at the rate (1 - mu**2)*v/(2*L) averaged over the cell
+    !   in s, and it is 0 across mu = -1 and 1.
+    ! With the cell volume V = dmu*int(ds/B) (Volume_G), the cell averages
+    ! in the uniform tube obey df_j,k/dt = -mu_j*v*(f_j,k+1/2 - f_j,k-1/2)/ds,
+    ! the finite-volume form of the streaming term. The uniform tube
+    ! switches off the focusing, and only that. implicit2 takes s as the
+    ! first and mu as the second coordinate. Swapping the coordinates
+    ! changes the sign of the bracket, so the nodes hold -H_mus.
 
     integer, intent(in):: iP
     real, intent(out):: Hamiltonian_N(-1:nS+1,-1:nMu+1)
@@ -4408,16 +4709,17 @@ contains
     integer:: j
     !--------------------------------------------------------------------------
     do j = -1, nMu + 1
-       Hamiltonian_N(:,j) = -0.5*(1 - Mu_I(j)**2)*Speed_I(iP)
+       Hamiltonian_N(:,j) = -0.5*(1 - Mu_I(j)**2)*Speed_I(iP)*Tube_I
     end do
 
   end subroutine set_streaming
   !============================================================================
   subroutine advance_streaming(Distr_G, Hamiltonian_N, Dt)
 
-    ! One step Dt of the streaming term for one momentum cell: implicit2
-    ! with s as the first and mu as the second coordinate (Volume_G =
-    ! ds*dmu, Hamiltonian_N = -H_mus at the nodes). In the step:
+    ! One step Dt of the streaming (and focusing) terms for one momentum
+    ! cell: implicit2 with s as the first and mu as the second coordinate
+    ! (Volume_G = dmu*int(ds/B), Hamiltonian_N = -H_mus at the nodes). In
+    ! the step:
     ! - the first-order upwind fluxes are implicit (backward Euler, the
     !   upwind neighbor at the new time level);
     ! - the second-order corrections are explicit, from f at the start of
@@ -4431,20 +4733,26 @@ contains
     !   (mu*v)**2*Dt/2, which widens the pulse of width sigma to about
     !   sqrt(sigma**2 + (mu*v)**2*Dt*t) (0.039 au after 1 h at 3.6 s, for
     !   10 MeV and mu ~ 1); it offsets part of the error from the mu cells;
-    ! - there is no flux across the mu faces, so each row of fixed mu is one
-    !   tridiagonal system along s, solved directly with the Thomas
-    !   algorithm (IsTetradiagNoUu: the rows are not coupled, Ll = Uu = 0);
+    ! - each row of fixed mu is one tridiagonal system along s, solved
+    !   directly with the Thomas algorithm (IsTetradiagNoUu). In the uniform
+    !   tube there is no flux across the mu faces and the rows are not
+    !   coupled (Ll = Uu = 0). On the Parker spiral the focusing flux goes
+    !   toward larger mu in every cell, so each row takes its inflow from
+    !   the row below only (Uu = 0): the rows, from mu = -1 up, take the
+    !   row below at the new time level, and the one sweep solves the
+    !   implicit system exactly;
     ! - implicit, so Dt need not keep C = mu*v*Dt/ds <= 1 for stability,
     !   but f stays positive only for a smaller C (with 12 cells in mu,
-    !   min f < 0 at max C = 0.53, not at 0.35); here max C = 0.29, 0.072
+    !   min f < 0 at max C = 1.05, not at 0.70); here max C = 0.29, 0.072
     !   and 0.018 for 3.6, 0.9 and 0.225 s (0.28, 0.069 and 0.017 with 16
-    !   cells in mu).
-    ! In the sum of the outflow increments of the second limiter, implicit2
-    ! takes the face toward smaller j (here mu) from the array of the faces
-    ! of the first coordinate (here the s face of the row below). With s
-    ! first this only weakens the second limiter in the cells with mu < 0
-    ! (and in the first row with mu > 0); with mu first, all second-order
-    ! corrections of the cells with mu < 0 would vanish in a uniform tube.
+    !   cells in mu). The Courant number of focusing,
+    !   (1 - mu**2)*v*Dt/(2*L*dmu), is largest in the first cell in s (L =
+    !   0.010 au averaged over that cell, 0.0088 au at the inner end): 0.44
+    !   and 0.11 for 0.9 and 0.225 s with 48 cells in mu (0.15 and 0.037
+    !   with 16), 0.22 for 0.225 s with 96 cells (0.073 with 32); with 96
+    !   cells and 0.9 s (0.88), f stays positive too.
+    ! The second limiter sums the outflow increments of all four faces of
+    ! the cell, so it does not depend on the order of the coordinates.
 
     real, intent(inout):: Distr_G(-1:nS+2,-1:nMu+2)
     real, intent(in):: Hamiltonian_N(-1:nS+1,-1:nMu+1), Dt
@@ -4453,6 +4761,15 @@ contains
     real:: DtIn
     !--------------------------------------------------------------------------
     DtIn = Dt
+    ! IsTetradiagNoUu: implicit2 solves the rows from mu = -1 up and drops
+    ! Uu, the inflow from the row above. This is valid only because every
+    ! mu-face increment of the nodes (H(i-1,j) - H(i,j) in implicit2, here
+    ! (1 - (mu_j+1/2)**2)*v/2 times the increment of 1/B across the cell)
+    ! is >= 0, as B falls outward everywhere on the line (0 in the uniform
+    ! tube), and because no Diffusion_FY is passed. With scattering, or on
+    ! a field line where B grows outward anywhere, call implicit2 without
+    ! IsTetradiagNoUu (implicit2 only tests whether it is present, so
+    ! .false. would not switch it off).
     call implicit2(nS, nMu, Distr_G, Volume_G, Hamiltonian_N, DtIn=DtIn, &
          IsTetradiagNoUu=.true.)
 
@@ -4501,6 +4818,229 @@ contains
 
   end subroutine set_exact_streaming
   !============================================================================
+  subroutine set_exact_focusing(Time_I)
+
+    ! ExactFocus_CIII(:,:,iTime,iP): the exact f of the momentum cells iP
+    ! of this processor at the times Time_I(iTime) of the diagnostics,
+    ! averaged over each cell; found again only if the grid or the times
+    ! have changed.
+    !
+    ! Along the characteristics of the Parker spiral,
+    !   ds/dt = mu*v,   dmu/dt = (1 - mu**2)*v/(2*L),
+    ! f is constant, and the flow keeps the phase volume dmu*ds/B
+    ! (Liouville: d(mu*v/B)/ds + d((1 - mu**2)*v/(2*L*B))/dmu = 0 for
+    ! 1/L = -dlnB/ds). The number of particles in a cell, the integral of
+    ! f*dmu*ds/B over it (the V*f that implicit2 advances), is therefore
+    ! the integral of f0 over the part of the phase space at t = 0 that the
+    ! flow takes into the cell. The paths depend on v only through the path
+    ! length l = v*t, so one set of paths serves all momenta. The cell
+    ! averages come from parcels of f0 followed forward:
+    ! - parcels: the nParcel points of a Fibonacci lattice, nParcel the
+    !   first Fibonacci number from nParcelFast (fast size) or nParcelFull
+    !   (full size) on, and a the one before it. Point n (0 to nParcel - 1)
+    !   has mu0 = -1 + 2*(n + 1/2)/nParcel and s0 = 0.1 + 0.02*x, where the
+    !   normal distribution function of x is u = (mod(n*a, nParcel) +
+    !   1/2)/nParcel between its values at (SMin - 0.1)/0.02 and 8: the
+    !   points are uniform in mu and follow the pulse in s. A point stands
+    !   for the part of the phase volume (1 + 0.6*mu)*dmu*ds/B around it,
+    !   so its weight is (1 + 0.6*mu0)/B(s0) times a constant;
+    ! - paths: steps of DeltaLength in l for (r, mu) with the classical
+    !   Runge-Kutta method (advance_parcel); a parcel leaves when it is at
+    !   or beyond either end of the line after a step;
+    ! - cells: after each step the weights of the parcels are summed in the
+    !   cells in (s, mu) where they are, over all processors. Each node in
+    !   ln p (nGaussP Gauss-Legendre nodes per cell, weight p**3*S(p), as
+    !   in set_exact_streaming) at each time takes these sums interpolated
+    !   linearly to its path length v*t (in one step a parcel moves by at
+    !   most 0.4 of a cell in s, and in mu by (1 - mu**2)*DeltaLength/(2*L),
+    !   up to 0.11 near the inner end: 0.9 of a cell with 16 cells in mu,
+    !   5.5 cells with 96); the result is divided by the cell volume
+    !   dmu*int(ds/B) and scaled so that the exact f holds the particles of
+    !   the initial f at t = 0;
+    ! - parallel: the parcels are split among the processors. The weights
+    !   are rounded to whole multiples of a quantum, 2**-50 of an upper
+    !   bound of their total (this changes a weight by less than 1e-6 of
+    !   itself), so all sums of them are exact, in any order, and do not
+    !   depend on nProc.
+    ! With ten times more parcels, L1 of the fast runs changes by 0.08%
+    ! with 16 cells in mu and by 0.4% with 32, L1_s by less than 0.1%, and
+    ! N/N0 of the exact f by 3e-6. With half the step DeltaLength, L1
+    ! changes by less than 0.1% (0.04% and 0.07% with 16 and 32 cells in
+    ! mu in the fast size, 0.02% in the full size), L1_s by up to 0.43%
+    ! (fast) and 0.04% (full), and N/N0 of the exact f by 1.3e-6 (fast)
+    ! and 2.7e-6 (full), less than 0.1% of the outflow. Paths followed
+    ! backward from nodes in each cell would fail: at 1 h the beam is
+    ! narrower than one cell in mu.
+
+    real, intent(in):: Time_I(4)
+
+    ! Gauss-Legendre nodes and weights on [-1,1] in ln p
+    real:: xP_I(nGaussP), wP_I(nGaussP)
+    ! Nodes in ln p at the times of the diagnostics (momentum cells of this
+    ! processor): path length v*t, weight, momentum cell and time
+    real, allocatable:: Length_I(:), WeightNode_I(:)
+    integer, allocatable:: iPNode_I(:), iTimeNode_I(:)
+    ! Parcels of this processor: r, mu, weight (a whole number of quanta)
+    ! and whether the parcel is on the line
+    real, allocatable:: RParcel_I(:), MuParcel_I(:), WeightParcel_I(:)
+    logical, allocatable:: IsOn_I(:)
+    ! Sums of the weights in the cells after this step and the one before
+    real:: Sum_C(nS,nMu), SumOld_C(nS,nMu)
+    real:: LnP, p, Weight, LengthMax, Low, High, Quantum, SumWeight, Frac
+    real:: CpuTime
+    integer:: nParcel, nBefore, nNext, nNode, iNode, iP, l, iTime, n
+    integer:: nFirstParcel, nLastParcel, nLevel, iLevel, k, j
+    !--------------------------------------------------------------------------
+    if(nMuExact == nMu .and. nSExact == nS .and. &
+         all(abs(TimeExact_I - Time_I) <= 1e-12*tFinal)) RETURN
+    nMuExact = nMu; nSExact = nS; TimeExact_I = Time_I
+    CpuTime = MPI_wtime()
+    if(allocated(ExactFocus_CIII)) deallocate(ExactFocus_CIII)
+    allocate(ExactFocus_CIII(nS,nMu,4,iFirst:iLast))
+    ExactFocus_CIII = 0.0
+    ! The nodes in ln p of the momentum cells of this processor
+    call gauss_legendre(nGaussP, xP_I, wP_I)
+    nNode = 4*nGaussP*(iLast - iFirst + 1)
+    allocate(Length_I(nNode), WeightNode_I(nNode), iPNode_I(nNode), &
+         iTimeNode_I(nNode))
+    nNode = 0
+    do iP = iFirst, iLast
+       do l = 1, nGaussP
+          LnP = 0.5*(LnPFace_I(iP-1) + LnPFace_I(iP) &
+               + (LnPFace_I(iP) - LnPFace_I(iP-1))*xP_I(l))
+          p = exp(LnP)
+          Weight = 0.5*(LnPFace_I(iP) - LnPFace_I(iP-1))*wP_I(l)*p**3 &
+               /DeltaQ_I(iP)*spectrum(p)
+          if(Weight <= 0.0) CYCLE
+          do iTime = 1, 4
+             nNode = nNode + 1
+             Length_I(nNode) = speed(p)*Time_I(iTime)
+             WeightNode_I(nNode) = Weight
+             iPNode_I(nNode) = iP; iTimeNode_I(nNode) = iTime
+          end do
+       end do
+    end do
+    ! The steps in l, the same on all processors: to the longest path, that
+    ! of the last node of the last cell with S > 0 at the last time
+    LnP = 0.5*(LnPFace_I(iPMax-1) + LnPFace_I(iPMax) &
+         + (LnPFace_I(iPMax) - LnPFace_I(iPMax-1))*xP_I(nGaussP))
+    LengthMax = speed(exp(LnP))*maxval(Time_I)
+    nLevel = ceiling(LengthMax/DeltaLength)
+    ! The Fibonacci lattice
+    nParcel = 1; nBefore = 1
+    do while(nParcel < merge(nParcelFull, nParcelFast, IsFull))
+       nNext = nParcel + nBefore; nBefore = nParcel; nParcel = nNext
+    end do
+    ! The normal distribution function at the ends of the release
+    Low = 0.5*erfc((sRelease - SMin)/(sqrt(2.0)*Sigma))
+    High = 0.5*erfc(-8/sqrt(2.0))
+    ! The quantum: each weight is below 2**50/nParcel quanta
+    Quantum = nParcel*(1 + Tilt)*tube(radius(sRelease + 8*Sigma))/2.0**50
+    ! The parcels of this processor
+    nFirstParcel = (iProc*nParcel)/nProc
+    nLastParcel = ((iProc + 1)*nParcel)/nProc - 1
+    allocate(RParcel_I(nFirstParcel:nLastParcel), &
+         MuParcel_I(nFirstParcel:nLastParcel), &
+         WeightParcel_I(nFirstParcel:nLastParcel), &
+         IsOn_I(nFirstParcel:nLastParcel))
+    do n = nFirstParcel, nLastParcel
+       MuParcel_I(n) = -1 + 2*(n + 0.5)/nParcel
+       RParcel_I(n) = radius(sRelease + Sigma*normal_quantile(Low &
+            + (High - Low)*(mod(int(n, Int8_)*nBefore, int(nParcel, Int8_)) &
+            + 0.5)/nParcel))
+       WeightParcel_I(n) = anint((1 + Tilt*MuParcel_I(n)) &
+            *tube(RParcel_I(n))/Quantum)
+    end do
+    IsOn_I = .true.
+    SumWeight = sum(WeightParcel_I)
+    call MPI_allreduce(MPI_IN_PLACE, SumWeight, 1, MPI_REAL, MPI_SUM, &
+         iComm, iError)
+    do iLevel = 0, nLevel
+       if(iLevel > 0)then
+          do n = nFirstParcel, nLastParcel
+             if(.not.IsOn_I(n)) CYCLE
+             call advance_parcel(RParcel_I(n), MuParcel_I(n))
+             IsOn_I(n) = RParcel_I(n) > RFace_I(0) .and. &
+                  RParcel_I(n) < RFace_I(nS)
+          end do
+       end if
+       Sum_C = 0.0
+       do n = nFirstParcel, nLastParcel
+          if(.not.IsOn_I(n)) CYCLE
+          k = min(nS, max(1, int((arc(RParcel_I(n)) - SMin)/DeltaS) + 1))
+          j = min(nMu, int((MuParcel_I(n) + 1)/DeltaMu) + 1)
+          Sum_C(k,j) = Sum_C(k,j) + WeightParcel_I(n)
+       end do
+       call MPI_allreduce(MPI_IN_PLACE, Sum_C, nS*nMu, MPI_REAL, MPI_SUM, &
+            iComm, iError)
+       if(iLevel > 0)then
+          do iNode = 1, nNode
+             Frac = Length_I(iNode)/DeltaLength - (iLevel - 1)
+             if(Frac <= 0.0 .or. Frac > 1.0) CYCLE
+             iP = iPNode_I(iNode); iTime = iTimeNode_I(iNode)
+             ExactFocus_CIII(:,:,iTime,iP) = ExactFocus_CIII(:,:,iTime,iP) &
+                  + WeightNode_I(iNode)*((1 - Frac)*SumOld_C + Frac*Sum_C)
+          end do
+       end if
+       SumOld_C = Sum_C
+    end do
+    ! Divide by the cell volumes, and scale to 2*sum(int(ds/B)*Pulse), the
+    ! particles of the initial f per unit S*d(p**3/3)*ds
+    do k = 1, nS
+       ExactFocus_CIII(k,:,:,:) = ExactFocus_CIII(k,:,:,:) &
+            *(2*sum(RelVolume_I(1:nS)*Pulse_I)/SumWeight) &
+            /(DeltaMu*RelVolume_I(k))
+    end do
+    CpuTime = MPI_wtime() - CpuTime
+    if(iProc == 0) write(*,'(a,i0,a,i0,a,f6.1,a)') ' exact f: ', nParcel, &
+         ' parcels, ', nLevel, ' steps in v*t,', CpuTime, ' s'
+
+  end subroutine set_exact_focusing
+  !============================================================================
+  subroutine advance_parcel(r, Mu)
+
+    ! One step DeltaLength in the path length l of a parcel at r with the
+    ! pitch-angle cosine Mu, by the classical Runge-Kutta method, for
+    !   dr/dl = mu*cos(psi),
+    !   dmu/dl = (1 - mu**2)/(2*L)
+    !          = (1 - mu**2)*cos(psi)*(1 + cos(psi)**2)/(2*r)
+    ! (from ds/dl = mu, ds = sec(psi)*dr); Mu stays in [-1, 1]
+
+    real, intent(inout):: r, Mu
+
+    ! dr/dl and dmu/dl at the four stages
+    real:: DrDl_I(4), DMuDl_I(4)
+    !--------------------------------------------------------------------------
+    call get_rates(r, Mu, DrDl_I(1), DMuDl_I(1))
+    call get_rates(r + 0.5*DeltaLength*DrDl_I(1), &
+         Mu + 0.5*DeltaLength*DMuDl_I(1), DrDl_I(2), DMuDl_I(2))
+    call get_rates(r + 0.5*DeltaLength*DrDl_I(2), &
+         Mu + 0.5*DeltaLength*DMuDl_I(2), DrDl_I(3), DMuDl_I(3))
+    call get_rates(r + DeltaLength*DrDl_I(3), Mu + DeltaLength*DMuDl_I(3), &
+         DrDl_I(4), DMuDl_I(4))
+    r = r + DeltaLength*(DrDl_I(1) + 2*DrDl_I(2) + 2*DrDl_I(3) &
+         + DrDl_I(4))/6
+    Mu = max(-1.0, min(1.0, Mu + DeltaLength*(DMuDl_I(1) + 2*DMuDl_I(2) &
+         + 2*DMuDl_I(3) + DMuDl_I(4))/6))
+
+  end subroutine advance_parcel
+  !============================================================================
+  subroutine get_rates(r, Mu, DrDl, DMuDl)
+
+    ! dr/dl and dmu/dl of a parcel at r with the pitch-angle cosine Mu (see
+    ! advance_parcel)
+
+    real, intent(in):: r, Mu
+    real, intent(out):: DrDl, DMuDl
+
+    real:: CosPsi
+    !--------------------------------------------------------------------------
+    CosPsi = 1/secant(r)
+    DrDl = Mu*CosPsi
+    DMuDl = 0.5*(1 - Mu**2)*CosPsi*(1 + CosPsi**2)/r
+
+  end subroutine get_rates
+  !============================================================================
   subroutine init_sums
 
     ! Allocates the sums and the distributions for the grids of
@@ -4517,30 +5057,41 @@ contains
   !============================================================================
   subroutine add_sums(iP, Distr_G, Exact_C)
 
-    ! Sums of the momentum cell iP with V = d(p**3/3)*dmu*ds: V*f at t = 0
-    ! (Exact_C absent); else V*f, V*fExact, V*|f - fExact| and V*|fExact|,
-    ! V*f and V*fExact summed over mu and over s, and f and exact f of the
-    ! 10 MeV pulse in the last cell in mu
+    ! Sums of the momentum cell iP with the cell volumes
+    ! V = d(p**3/3)*dmu*int(ds/B): V*f at t = 0 (Exact_C absent); else
+    ! V*f, V*fExact, V*|f - fExact| and V*|fExact|, V*f and V*fExact summed
+    ! over mu and over s, and f and exact f of the 10 MeV pulse in the last
+    ! cell in mu. Each sum is d(p**3/3)*dmu*ds times a sum of f (or exact
+    ! f) times int(ds/B)/ds, which is 1 in the uniform tube.
 
     integer, intent(in):: iP
     real, intent(in):: Distr_G(-1:nS+2,-1:nMu+2)
     real, optional, intent(in):: Exact_C(nS,nMu)
 
     real:: Volume
+    ! f and exact f times int(ds/B)/ds
+    real:: VDistr_C(nS,nMu), VExact_C(nS,nMu)
+    integer:: j
     !--------------------------------------------------------------------------
     Volume = DeltaQ_I(iP)*DeltaMu*DeltaS
+    do j = 1, nMu
+       VDistr_C(:,j) = Distr_G(1:nS,j)*RelVolume_I(1:nS)
+    end do
     if(.not.present(Exact_C))then
-       Sum_VI(1,iP) = Volume*sum(Distr_G(1:nS,1:nMu))
+       Sum_VI(1,iP) = Volume*sum(VDistr_C)
        RETURN
     end if
-    Sum_VI(2,iP) = Volume*sum(Distr_G(1:nS,1:nMu))
-    Sum_VI(3,iP) = Volume*sum(Exact_C)
-    Sum_VI(4,iP) = Volume*sum(abs(Distr_G(1:nS,1:nMu) - Exact_C))
-    Sum_VI(5,iP) = Volume*sum(abs(Exact_C))
-    SumS_VII(1,:,iP) = Volume*sum(Distr_G(1:nS,1:nMu), DIM=2)
-    SumS_VII(2,:,iP) = Volume*sum(Exact_C, DIM=2)
-    SumMu_VII(1,:,iP) = Volume*sum(Distr_G(1:nS,1:nMu), DIM=1)
-    SumMu_VII(2,:,iP) = Volume*sum(Exact_C, DIM=1)
+    do j = 1, nMu
+       VExact_C(:,j) = Exact_C(:,j)*RelVolume_I(1:nS)
+    end do
+    Sum_VI(2,iP) = Volume*sum(VDistr_C)
+    Sum_VI(3,iP) = Volume*sum(VExact_C)
+    Sum_VI(4,iP) = Volume*sum(abs(VDistr_C - VExact_C))
+    Sum_VI(5,iP) = Volume*sum(abs(VExact_C))
+    SumS_VII(1,:,iP) = Volume*sum(VDistr_C, DIM=2)
+    SumS_VII(2,:,iP) = Volume*sum(VExact_C, DIM=2)
+    SumMu_VII(1,:,iP) = Volume*sum(VDistr_C, DIM=1)
+    SumMu_VII(2,:,iP) = Volume*sum(VExact_C, DIM=1)
     if(iP /= iBand) RETURN
     Band_VI(1,:) = Distr_G(1:nS,nMu)
     Band_VI(2,:) = Exact_C(:,nMu)
@@ -4606,7 +5157,9 @@ contains
     ! - the root-mean-square width in s of the 10 MeV pulse in the last
     !   cell in mu, and the part of the protons on the grid below s0
     !   (cell centers below s0);
-    ! - min f, the largest Courant number mu*v*Dt/ds and the wall time.
+    ! - min f, the largest Courant number mu*v*Dt/ds (with focusing, the
+    !   larger of it and (1 - mu**2)*v*Dt/(2*L*dmu), from the increments of
+    !   the Hamiltonian function, mu = 0) and the wall time.
 
     real, intent(in):: Dt, CpuTime
     real, intent(out):: Result_V(nResult)
@@ -4631,6 +5184,9 @@ contains
          /sum(DistS_VI, DIM=2)
     Result_V(14) = DistrMin
     Result_V(15) = MuCell_I(nMu)*Speed_I(iPMax)*Dt/DeltaS
+    if(UseFocusing) Result_V(15) = max(Result_V(15), &
+         0.5*Speed_I(iPMax)*Dt/DeltaMu*maxval((Tube_I(1:nS) &
+         - Tube_I(0:nS-1))/(DeltaS*RelVolume_I(1:nS))))
     Result_V(16) = CpuTime
 
   end subroutine get_results
@@ -4641,9 +5197,9 @@ contains
     !   NameFile.out     s, dN/(N0*ds) (f and exact f), and f and exact f
     !                    of the 10 MeV pulse in the last cell in mu
     !   NameFile_mu.out  mu, dN/(N0*dmu) (f and exact f)
-    ! The step counts of the fast runs (125, 500 and 2000) differ from
-    ! those of the full runs (1000, 4000 and 16000), so their files do not
-    ! overwrite each other.
+    ! The step counts of the fast runs (125, 500 and 2000; focusing 500 and
+    ! 2000) differ from those of the full runs (1000, 4000 and 16000;
+    ! focusing 4000 and 16000), so their files do not overwrite each other.
 
     character(len=*), intent(in):: NameFile
     integer, intent(in):: nStep
@@ -4704,33 +5260,91 @@ contains
        write(*,'(i4,i6,f11.5,f10.5,2f10.5)') nMu, nStep_I(iRun), &
             Result_VI(10:13,iRun)
     end do
-    write(*,'(a)') ' exact f: f0 at s - mu*v*t averaged over each cell;'// &
-         ' width: rms width in s'
-    write(*,'(a)') ' of 10 MeV f in the last mu cell; below s0: part of'// &
-         ' the protons on the grid'
+    if(UseFocusing)then
+       write(*,'(a)') ' exact f: f0 along the characteristics, cell'// &
+            ' averages; max C: in s or in mu;'
+       write(*,'(a)') ' width: rms width in s of 10 MeV f in the last mu'// &
+            ' cell; below s0: part of the'
+       write(*,'(a)') ' protons on the grid'
+    else
+       write(*,'(a)') ' exact f: f0 at s - mu*v*t averaged over each'// &
+            ' cell; width: rms width in s'
+       write(*,'(a)') ' of 10 MeV f in the last mu cell; below s0: part'// &
+            ' of the protons on the grid'
+    end if
 
   end subroutine print_tables
   !============================================================================
-  subroutine check_streaming(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I)
+  subroutine print_effect(nStep, ResultOn_V, ResultOff_V, RefL1Off, &
+       RefL1sOff)
 
-    ! PASS (every run): min f >= 0, |N/N0 - NExact/N0| <= TolNumber, and L1
-    ! and L1_s within the relative tolerances TolL1 and TolL1s of the
-    ! reference values RefL1Run_I and RefL1sRun_I. Processor 0 prints the
-    ! tolerances and NameTest: PASS or FAIL.
+    ! Processor 0: the effect of focusing, from the runs with nStep steps
+    ! with focusing (ResultOn_V) and without (ResultOff_V, the uniform
+    ! tube): N/N0 - 1, A1 and the part below s0 (f and exact f), then L1
+    ! and L1_s of the run without focusing with their reference values
+    ! RefL1Off and RefL1sOff (those of the streaming test)
+
+    integer, intent(in):: nStep
+    real, intent(in):: ResultOn_V(nResult), ResultOff_V(nResult), &
+         RefL1Off, RefL1sOff
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    write(*,'(a,i0,a,i0,a)') ' effect of focusing (', nMu, ' cells in mu, ', &
+         nStep, ' steps), f and exact f:'
+    write(*,'(a)') ' focusing    N/N0-1     exact        A1     exact'// &
+         '  below s0     exact'
+    write(*,'(a,4f10.6,2f10.5)') '       on', ResultOn_V(1:2), &
+         ResultOn_V(6:7), ResultOn_V(12:13)
+    write(*,'(a,4f10.6,2f10.5)') '      off', ResultOff_V(1:2), &
+         ResultOff_V(6:7), ResultOff_V(12:13)
+    write(*,'(a,f8.5,a,f8.5,a,es10.3,a,es10.3,a)') ' off: L1', &
+         ResultOff_V(3), ' (ref', RefL1Off, '), L1_s', ResultOff_V(4), &
+         ' (ref', RefL1sOff, ')'
+
+  end subroutine print_effect
+  !============================================================================
+  subroutine check_runs(NameTest, Result_VI, RefL1Run_I, RefL1sRun_I, &
+       nFocusIn)
+
+    ! PASS (every run): min f >= 0, N/N0 close to NExact/N0, and L1 and
+    ! L1_s within the relative tolerances TolL1 and TolL1s of the reference
+    ! values RefL1Run_I and RefL1sRun_I. N/N0: |N/N0 - NExact/N0| <=
+    ! TolOutflow*|NExact/N0 - 1| for the first nFocusIn runs (with
+    ! focusing, see set_size), <= TolNumber for the others. Processor 0
+    ! prints the tolerances and NameTest: PASS or FAIL.
 
     character(len=*), intent(in):: NameTest
     real, intent(in):: Result_VI(:,:), RefL1Run_I(:), RefL1sRun_I(:)
+    integer, optional, intent(in):: nFocusIn
 
+    ! The tolerance of |N/N0 - NExact/N0| of each run
+    real:: TolNumber_I(size(Result_VI, 2))
+    ! The tolerance of the run with focusing switched off, as text
+    character(len=18):: NameOff
+    integer:: nFocus
     logical:: IsPass
     !--------------------------------------------------------------------------
     if(iProc /= 0) RETURN
+    nFocus = 0
+    if(present(nFocusIn)) nFocus = nFocusIn
+    TolNumber_I = TolNumber
+    TolNumber_I(1:nFocus) = TolOutflow*abs(Result_VI(2,1:nFocus))
     IsPass = all(Result_VI(14,:) >= 0.0) .and. &
-         all(abs(Result_VI(1,:) - Result_VI(2,:)) <= TolNumber) .and. &
+         all(abs(Result_VI(1,:) - Result_VI(2,:)) <= TolNumber_I) .and. &
          all(abs(Result_VI(3,:)/RefL1Run_I - 1) <= TolL1) .and. &
          all(abs(Result_VI(4,:)/RefL1sRun_I - 1) <= TolL1s)
-    write(*,'(a,es8.1,a)') ' tolerances: min f >= 0, |N/N0 - exact| <=', &
-         TolNumber, ','
-    write(*,'(2(a,f5.2))') ' |L1/ref L1 - 1| <=', TolL1, &
+    NameOff = ''
+    if(nFocus == 0)then
+       write(*,'(a,es8.1,a)') ' tolerances: min f >= 0, |N/N0 - exact| <=', &
+            TolNumber, ','
+    else
+       write(*,'(a,f5.2,a,es8.1,a)') ' tolerances: min f >= 0,'// &
+            ' |N/N0 - exact| <=', TolOutflow, '*|exact| =', &
+            TolNumber_I(1), ','
+       if(nFocus < size(Result_VI, 2)) &
+            write(NameOff,'(a,es8.1,a)') ' off run:', TolNumber, ','
+    end if
+    write(*,'(a,2(a,f5.2))') trim(NameOff), ' |L1/ref L1 - 1| <=', TolL1, &
          ', |L1_s/ref L1_s - 1| <=', TolL1s
     if(IsPass)then
        write(*,'(a)') NameTest//': PASS'
@@ -4738,7 +5352,7 @@ contains
        write(*,'(a)') NameTest//': FAIL'
     end if
 
-  end subroutine check_streaming
+  end subroutine check_runs
   !============================================================================
   real function rms_width(Distr_I)
 
@@ -4798,6 +5412,82 @@ contains
 
   end function kinetic
   !============================================================================
+  real function radius(s)
+
+    ! The heliocentric distance r (au) at the distance s (au) along the
+    ! Parker spiral: Newton iterations for arc(r) = s from r = s, until the
+    ! step is below 1e-15 au (arc(r) >= r and arc is convex, so r decreases
+    ! monotonically to the root)
+
+    real, intent(in):: s
+
+    real:: Step
+    integer:: iIter
+    !--------------------------------------------------------------------------
+    radius = s
+    do iIter = 1, 100
+       Step = (arc(radius) - s)/secant(radius)
+       radius = radius - Step
+       if(abs(Step) < 1e-15) EXIT
+    end do
+
+  end function radius
+  !============================================================================
+  real function arc(r)
+
+    ! The distance (au) along the Parker spiral from the center of the Sun
+    ! to the heliocentric distance r (au): (r*sec(psi) + rc*asinh(r/rc))/2
+
+    real, intent(in):: r
+    !--------------------------------------------------------------------------
+    arc = 0.5*(r*secant(r) + RSpiral*asinh(r/RSpiral))
+
+  end function arc
+  !============================================================================
+  real function secant(r)
+
+    ! sec(psi) = B/B_r = sqrt(1 + (r/rc)**2) on the Parker spiral at r (au)
+
+    real, intent(in):: r
+    !--------------------------------------------------------------------------
+    secant = sqrt(1 + (r/RSpiral)**2)
+
+  end function secant
+  !============================================================================
+  real function tube(r)
+
+    ! 1/B = r**2*cos(psi) on the Parker spiral at r (au), with B_r*r**2 = 1:
+    ! the cross section of the flux tube per unit magnetic flux
+
+    real, intent(in):: r
+    !--------------------------------------------------------------------------
+    tube = r**2/secant(r)
+
+  end function tube
+  !============================================================================
+  real function normal_quantile(u)
+
+    ! The x with Phi(x) = u (0 < u < 1) for the normal distribution
+    ! function Phi(x) = erfc(-x/sqrt(2))/2: the rational approximation
+    ! 26.2.23 of Abramowitz and Stegun (error below 4.5e-4), then three
+    ! Newton steps
+
+    real, intent(in):: u
+
+    real:: t, x
+    integer:: iIter
+    !--------------------------------------------------------------------------
+    t = sqrt(-2*log(min(u, 1 - u)))
+    x = t - (2.515517 + 0.802853*t + 0.010328*t**2) &
+         /(1 + 1.432788*t + 0.189269*t**2 + 0.001308*t**3)
+    if(u < 0.5) x = -x
+    do iIter = 1, 3
+       x = x - (0.5*erfc(-x/sqrt(2.0)) - u)*sqrt(2*cPi)*exp(0.5*x**2)
+    end do
+    normal_quantile = x
+
+  end function normal_quantile
+  !============================================================================
   subroutine gauss_legendre(n, x_I, w_I)
 
     ! Nodes x_I (ascending) and weights w_I of the n-point Gauss-Legendre
@@ -4840,7 +5530,8 @@ program test_transport
   use ModTestAcceleration, ONLY: test_FocusedBetatron, test_FocusedFermi, &
        test_FocusedIsoCompression
   use ModTestTransport, ONLY: test_FocusedStreamingStep, &
-       test_FocusedStreamingMu96
+       test_FocusedStreamingMu96, test_FocusedFocusingStep, &
+       test_FocusedFocusingMu96
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -4908,8 +5599,8 @@ program test_transport
   case('focused_isocomp')
      call test_FocusedIsoCompression
   case('focused_stream')
-     ! All tests of ModTestTransport in the fast size (not in the run
-     ! without a test name: about 10 to 20 s on 1 processor)
+     ! The streaming tests of ModTestTransport in the fast size (not in
+     ! the run without a test name: about 10 to 20 s on 1 processor)
      call test_FocusedStreamingStep
      call test_FocusedStreamingMu96
   case('focused_stream_step')
@@ -4917,17 +5608,32 @@ program test_transport
   case('focused_stream_mu96')
      call test_FocusedStreamingMu96
   case('focused_stream_full')
-     ! All tests of ModTestTransport in the full size (about 4 to 10 min
-     ! on 4 processors)
+     ! The streaming tests in the full size (about 4 to 10 min on 4
+     ! processors)
      call test_FocusedStreamingStep(IsFullIn=.true.)
      call test_FocusedStreamingMu96(IsFullIn=.true.)
+  case('focused_focus')
+     ! The focusing tests of ModTestTransport in the fast size (not in the
+     ! run without a test name: about 15 to 30 s on 1 processor)
+     call test_FocusedFocusingStep
+     call test_FocusedFocusingMu96
+  case('focused_focus_step')
+     call test_FocusedFocusingStep
+  case('focused_focus_mu96')
+     call test_FocusedFocusingMu96
+  case('focused_focus_full')
+     ! The focusing tests in the full size (about 6 to 15 min on 4
+     ! processors)
+     call test_FocusedFocusingStep(IsFullIn=.true.)
+     call test_FocusedFocusingMu96(IsFullIn=.true.)
   case default
      call CON_stop('test_transport: unknown test '//trim(NameTest)// &
           '; use dperp, unisphere3d, r2sphere3d, line2sphere3d, drift, '// &
           'driftrotation, driftuniform, driftradial, driftline, '// &
           'focused_acce, focused_betatron, focused_fermi, '// &
           'focused_isocomp, focused_stream, focused_stream_step, '// &
-          'focused_stream_mu96 or focused_stream_full')
+          'focused_stream_mu96, focused_stream_full, focused_focus, '// &
+          'focused_focus_step, focused_focus_mu96 or focused_focus_full')
   end select
 
   call MPI_finalize(iError)
