@@ -31,7 +31,9 @@
 !                   test_FocusedFermi (parallel compression)
 !                   test_FocusedIsoCompression (isotropic compression, control)
 !   ModTestTransport  focused transport of a proton pulse along a field
-!                   line (implicit2 of ModPoissonBracket), term by term:
+!                   line, term by term (implicit2 of ModPoissonBracket
+!                   for streaming and focusing, scatter_distribution of
+!                   SP_ModDiffusion for scattering):
 !                   test_FocusedStreamingStep (streaming in a uniform
 !                   tube, three time steps)
 !                   test_FocusedStreamingMu96 (the same, twice the cells
@@ -40,6 +42,8 @@
 !                   the Parker spiral, two time steps, then focusing off)
 !                   test_FocusedFocusingMu96 (streaming and focusing,
 !                   twice the cells in mu)
+!                   test_FocusedScatterStep (pitch-angle scattering
+!                   alone on the Parker spiral, three time steps)
 ! Each test is one subroutine that contains its own helper routines (the
 ! tests of ModTestDrift also share four routines of the module, and those
 ! of ModTestTransport share most of theirs).
@@ -52,11 +56,20 @@
 ! of ModTestAcceleration, or focused_betatron, focused_fermi and
 ! focused_isocomp for one of them. The tests of ModTestTransport run in
 ! a fast size (10 to 60 s on 1 processor) or in the full size (minutes
-! on 4 processors): focused_stream and focused_stream_full for the two
-! streaming tests (focused_stream_step and focused_stream_mu96 for one
-! of them, fast), focused_focus and focused_focus_full for the two
-! focusing tests (focused_focus_step and focused_focus_mu96 for one of
-! them, fast).
+! on 4 processors, scattering less than one): focused_stream and
+! focused_stream_full for the two streaming tests (focused_stream_step
+! and focused_stream_mu96 for one of them, fast), focused_focus and
+! focused_focus_full for the two focusing tests (focused_focus_step and
+! focused_focus_mu96 for one of them, fast), and focused_scatter and
+! focused_scatter_full for the scattering test. The scattering test
+! calls the scattering routine of M-FLAMPA, whose cells in p and mu are
+! set at compile time: it needs nMomentum = 80 and an even
+! nPitchAngle >= 4 (48 as in the report),
+!   ./Config.pl -g=20000,80,48
+! and with the default sizes (nMomentum = 100, nPitchAngle = 1) it stops
+! and says so. The streaming and focusing tests give the same results in
+! both builds; for the other tests configure back with
+!   ./Config.pl -g=20000,100,1
 ! The program runs on 1 or more MPI processors, e.g.
 !   mpirun -np 4 ./test_transport.exe dperp
 ! and the results do not depend on the number of processors.
@@ -3948,9 +3961,11 @@ end module ModTestAcceleration
 module ModTestTransport
 
   ! Tests of the focused transport of energetic particles along a magnetic
-  ! field line: implicit2 of ModPoissonBracket (unchanged) for a proton
-  ! pulse, against exact solutions. The series covers the focused
-  ! transport equation term by term:
+  ! field line for a proton pulse, against exact solutions: implicit2 of
+  ! ModPoissonBracket (unchanged) for streaming and focusing, and
+  ! scatter_distribution of SP_ModDiffusion (unchanged) for pitch-angle
+  ! scattering. The series covers the focused transport equation term by
+  ! term:
   ! 1. streaming in a uniform tube: test_FocusedStreamingStep, three time
   !    steps (convergence in Dt), and test_FocusedStreamingMu96, twice the
   !    cells in mu (convergence in mu);
@@ -3958,11 +3973,17 @@ module ModTestTransport
   !    test_FocusedFocusingStep, two time steps, then the first of them
   !    with focusing switched off (the effect of focusing), and
   !    test_FocusedFocusingMu96, twice the cells in mu;
-  ! 3. scattering and cooling: planned, in later tests.
+  ! 3. pitch-angle scattering alone on the Parker spiral (release, then
+  !    scatter): test_FocusedScatterStep, three time steps (convergence
+  !    in Dt), with the cells in p and mu of M-FLAMPA (set at compile
+  !    time, see the usage at the top of the file);
+  ! 4. cooling in the solar wind: planned, in a later test.
   ! Each test runs in a fast default size or, with IsFullIn = .true., in
   ! the full size. The tests share the size, the grids, the initial f, the
   ! runs (run_test, run_pulse), the sums, diagnostics and norms and the
-  ! output files. Each term has its own subroutines: for streaming,
+  ! output files; the scattering test shares the size, the grids and the
+  ! initial f, and has its own runs, sums and output (run_scatter and the
+  ! routines after it). Each term has its own subroutines: for streaming,
   ! set_streaming (the Hamiltonian function at the nodes),
   ! advance_streaming (the implicit step) and set_exact_streaming (the
   ! exact solution). Focusing needs no step of its own: on a field line
@@ -3972,9 +3993,11 @@ module ModTestTransport
   ! spiral. It sets 1/B at the nodes of the Hamiltonian function, the cell
   ! volumes and the cell averages of f0 (set_grid_mu_s, set_parker_spiral;
   ! in the uniform tube these factors are exactly 1, so the streaming
-  ! tests do not change), and the exact solution (set_exact_focusing). A
-  ! later term adds its own Hamiltonian function or coefficient and a test
-  ! subroutine.
+  ! tests do not change), and the exact solution (set_exact_focusing).
+  ! Scattering takes the routine and the coefficient of M-FLAMPA
+  ! (set_scatter_line) and an exact solution from the eigenmodes in mu
+  ! (set_scatter_modes). A later term adds its own Hamiltonian function or
+  ! coefficient and a test subroutine.
   !
   ! Physics. The focused transport equation for the gyrotropic distribution
   ! f(s,p,mu,t) of particles with momentum p, speed v and pitch-angle
@@ -3986,15 +4009,15 @@ module ModTestTransport
   ! with the focusing length L, 1/L = -dlnB/ds. The plasma terms are the
   ! advection with the solar wind and the adiabatic changes of p and mu
   ! (cooling, betatron and Fermi terms, see ModTestAcceleration). The tests
-  ! here have no scattering (D_mumu = 0) and no plasma terms (the plasma is
-  ! at rest, u = 0): each particle keeps p and v and moves along a
-  ! characteristic,
+  ! here have no plasma terms (the plasma is at rest, u = 0). The tests of
+  ! streaming and focusing have no scattering (D_mumu = 0): each particle
+  ! keeps p and v and moves along a characteristic,
   !
   !   ds/dt = mu*v,   dmu/dt = (1 - mu**2)*v/(2*L),
   !
   ! on which f is constant. Nothing enters through the ends of the line:
   ! f0 = 0 below its inner end SMin, and the particles that reach an end
-  ! leave.
+  ! leave. The test of scattering has scattering alone (see below).
   ! - Streaming: B is constant along the line (a uniform tube, L = oo), mu
   !   is constant, and
   !
@@ -4020,6 +4043,53 @@ module ModTestTransport
   !   (to 0.138): the beam reaches mu = 0.979, the face between the last
   !   two of 96 cells, late (where B has fallen by 24, for mu0 = 0), and
   !   at 1 h 5.4% of the protons are still below it, 0.2% in the exact f.
+  ! - Scattering: the release on the Parker spiral, then neither streaming
+  !   nor focusing, only
+  !
+  !     df/dt = d/dmu(D_mumu*df/dmu),
+  !
+  !   with no flux at mu = -1 and 1 (D_mumu = 0 there). Nothing moves in s
+  !   or in p, so each cell in (s, p) relaxes on its own: the average of f
+  !   over mu stays, and the anisotropy decays, more slowly at larger p
+  !   (with this D_mumu) and r (lambda_par ~ r). The test advances f with
+  !   the routine of M-FLAMPA, scatter_distribution of SP_ModDiffusion,
+  !   and its coefficient from set_diffusion_coef with the fixed mean free
+  !   path of #USEFIXEDMFPUPSTREAM (that of the upstream of a shock, here
+  !   on the whole line, see set_scatter_line):
+  !
+  !     D_mumu = v/(lambda_mumu*p/p_inj)*(1 - mu**2)*|mu|**(2/3),
+  !     lambda_mumu = (14/27)*lambda_par,
+  !     lambda_par = 0.5 au*(r/1 au)*(p*c/1 GeV)**(1/3),
+  !
+  !   with v and p at the center of the cell in p, r at the center of the
+  !   cell in s, and p_inj the momentum of EnergyInjIo, half a cell below
+  !   the lowest face in p: the routine divides v/lambda_mumu by
+  !   Momentum_G = p/p_inj. On the faces in mu where v*|mu| < 10*V_A,
+  !   with the Alfven speed V_A, it replaces (1 - mu**2)*|mu|**(2/3) by
+  !   its value at |mu| = dmu, (1 - dmu**2)*dmu**(2/3) (0.1200 for 48
+  !   cells, dmu = 1/24). With V_A = 6.9 km/s (n = 1e7 m**-3, B = 1 nT;
+  !   they enter only here) this is only the face mu = 0, and the faces at
+  !   mu = +-dmu have this value anyway. The D_mumu of the report (Figure
+  !   6b) differs in two ways: it has no factor p_inj/p (here 0.378, 0.267
+  !   and 0.188 at 5, 10 and 20 MeV, and it depends on the grid in p), and
+  !   its floor is at |mu| < 0.05 (0.1354). With the factor, A1 falls below
+  !   0.01 after 19.5 min, against 4.8 min with the D_mumu of the report
+  !   (both exact, all protons); the floor alone delays this by 2.6%. The
+  !   test prints A1 for both, the latter with the rate of the report
+  !   (v/lambda_mumu averaged over the cell in p, not at its center).
+  !   Exact f (set_scatter_modes): with fIso the average of f over mu and
+  !   g = f/fIso - 1, dg/dtau = d/dmu(Phi*dg/dmu), with tau = Rate*t, Rate
+  !   = v/(lambda_mumu*p/p_inj) of the cell, Phi = (1 - z**2)*z**(2/3) and
+  !   z = max(|mu|, dmu): the D_mumu of the routine on every face of its
+  !   grid. g = 0.6*mu at t = 0 is odd and Phi is even, so g stays odd. It
+  !   is a sum of eigenmodes of the operator, each decaying as
+  !   exp(-Rate_k*tau), on a grid 25 times finer in mu (as in the report),
+  !   averaged over the cells of M-FLAMPA. Its error falls as the square
+  !   of the fine cells; from grids 50 and 100 times finer it is at most
+  !   2.3e-6 in L1 and 3.4e-6 in A1 (at 4 to 6 min), about 1/14 of the
+  !   tolerances of the test. The same modes on the cells of M-FLAMPA give
+  !   the solution of the scheme exact in time (fSemi): f - fSemi is the
+  !   error of the time step, and fSemi - fExact that of the cells in mu.
   !
   ! Field line (UseFocusing). In a solar wind of speed u = 400 km/s from
   ! the Sun rotating at Omega (sidereal period 25.38 d), the field line is
@@ -4060,13 +4130,23 @@ module ModTestTransport
   !   the path of a 10 MeV proton within 0.125 h, and by 67 within 1 h (to
   !   r = 0.985 au), so the beam is still wide in the fast size (see
   !   above).
+  ! The scattering test runs to 1 h in both sizes, with steps of 4.5 s (as
+  ! in the report), 2.25 and 1.125 s, on the 80 cells in p and the cells
+  ! in mu of M-FLAMPA (48 as in the report): the full size has the 440
+  ! cells in s of the report, the fast size the first 80 of them. Beyond
+  ! them f0 is below 1e-54 of its maximum (f = cFloor), so both sizes
+  ! give the same results to all printed digits.
   !
   ! The momentum cells with S > 0 are split among the processors. The sums
   ! of each momentum cell are reduced and added in a fixed order, so the
   ! results do not depend on nProc (for the exact solution of focusing,
-  ! see set_exact_focusing). Processor 0 prints a few lines of diagnostics
-  ! during each run (show_progress), then the results (print_tables,
-  ! check_runs), and writes the files of each run (save_files).
+  ! see set_exact_focusing). The scattering test splits the cells in s
+  ! instead (the routine of M-FLAMPA advances all cells in p of a line):
+  ! each processor has one field line with its cells, and the sums of
+  ! each cell in s are added in a fixed order. Processor 0 prints a few
+  ! lines of diagnostics during each run (show_progress), then the results
+  ! (print_tables, check_runs), and writes the files of each run
+  ! (save_files); for scattering, see run_scatter.
 
   use ModPoissonBracket, ONLY: implicit2, UseKoren
   use ModPlotFile, ONLY: save_plot_file
@@ -4083,6 +4163,7 @@ module ModTestTransport
   public:: test_FocusedStreamingMu96 ! twice the cells in mu
   public:: test_FocusedFocusingStep  ! focusing: two time steps, on/off
   public:: test_FocusedFocusingMu96  ! focusing: twice the cells in mu
+  public:: test_FocusedScatterStep   ! scattering alone: three time steps
 
   ! Proton rest energy (MeV), speed of light (au/h) and p10 in units of
   ! m*c (the momentum of a 10 MeV proton)
@@ -4195,6 +4276,69 @@ module ModTestTransport
   ! Distributions in s and in mu (dN/N0 per cell, get_results)
   real, allocatable:: DistS_VI(:,:), DistMu_VI(:,:)
 
+  ! Scattering (test_FocusedScatterStep). Mean free path lambda0 (au) of
+  ! #USEFIXEDMFPUPSTREAM; number density (m**-3) and B (T) of the plasma at
+  ! rest, which enter only through the Alfven speed in the floor of D_mumu
+  ! (V_A = 6.9 km/s); r (au) of the node of the line before the cells, for
+  ! the shock of set_diffusion_coef (see set_scatter_line); the floor of
+  ! |mu| in the D_mumu of the report; the largest Rate_k*tau of a mode
+  ! that is evaluated (exp(-200) = 1.4e-87); the smallest S*G of a cell
+  ! (f0 = S*G*(1 + 0.6*mu) + cFloor) for which the modes are evaluated
+  ! (else g = 0: S*G*g is far below cFloor), and of S and of G for which
+  ! S*G is evaluated (see add_scatter_sums); A1 at the crossing time
+  real, parameter:: Lambda0Scat = 0.5, nPlasmaSi = 1e7, BPlasmaSi = 1e-9, &
+       rNodeShock = 0.01, MuFloorReport = 0.05, ExpCutMode = 200.0, &
+       AnisoMin = 1e-100, A1Cross = 0.01
+  ! The cells of the fine grid in mu (exact f) per cell of M-FLAMPA, the
+  ! samples per run (as in the report: every 0.01 h) and the sample of the
+  ! files in mu (0.05 h)
+  integer, parameter:: nFineMu = 25, nSample = 100, iSampleMu = 5
+  ! Reference values of the scattering runs (steps of 4.5, 2.25 and 1.125
+  ! s; both sizes): the largest L1 over the samples and the largest
+  ! |A1 - A1 exact|. From these runs; an independent implementation of
+  ! the coefficient (the constants and formulas of M-FLAMPA), the scheme
+  ! (the same backward Euler steps) and the exact f (eigenmodes on all of
+  ! -1 < mu < 1) gives the same values within 1e-8 (relative) and A1
+  ! within 3e-11 at every sample.
+  real, parameter:: RefL1Scat_I(3) = [2.2866e-3, 1.8196e-3, 1.5848e-3], &
+       RefDA1Scat_I(3) = [3.6473e-3, 2.8128e-3, 2.3936e-3]
+  ! PASS: tolerance of |N/N0 - 1| and of L1_s (round-off: at most 6e-14
+  ! in these runs), and of the ratio of the errors of the time step of
+  ! two runs relative to 2 (first order: 1.952 and 1.975 here); L1 and
+  ! |A1 - A1 exact| use TolL1
+  real, parameter:: TolNumberScat = 1e-12, TolRatioScat = 0.05
+  ! Results of a scattering run: max |N/N0 - 1|, min f, max L1 and its
+  ! time (h), max L1_mu, max L1_s, max L1_t (the error of the time step),
+  ! max |A1 - A1 exact| and its time (h), the time (h) when A1 falls below
+  ! A1Cross (f, exact f, fSemi, the report), max |A1 semi - A1 exact|, and
+  ! the wall time
+  integer, parameter:: nResultScat = 15
+  ! Series of the samples of a scattering run (rows): N/N0 - 1, A1 (f,
+  ! exact f, fSemi, the report), L1, L1_t, L1_mu, L1_s and min f
+  integer, parameter:: nSeriesScat = 10
+  ! Eigenmodes of the anisotropy g in mu > 0 (set_scatter_modes): the
+  ! rates (ascending), the coefficients of g at t = 0, the averages over
+  ! the cells of M-FLAMPA with mu > 0 (one column per mode) and the
+  ! moments 2*sum(mu*average) (cell centers)
+  type ModeType
+     real, allocatable:: Rate_I(:), Coef_I(:), Avg_II(:,:), Moment_I(:)
+  end type ModeType
+  ! The modes of the exact f, of fSemi and of the report
+  type(ModeType):: ModeExact, ModeSemi, ModeReport
+  ! The cells in s of this processor; whether M-FLAMPA is set up
+  ! (set_scatter_line)
+  integer:: iSFirst = 0, iSLast = 0
+  logical:: IsScatterInit = .false.
+  ! Rate of D_mumu of the routine, v/(lambda_mumu*p/p_inj), and of the
+  ! report, v/lambda_mumu averaged over the cell in p (1/s), for the
+  ! cells in s of this processor and in p
+  real, allocatable:: RateScat_II(:,:), RateReport_II(:,:)
+  ! Sums per cell in s (add_scatter_sums), the number per cell in s at
+  ! t = 0, the series of the samples and the distribution in mu (dN/N0
+  ! per cell, f and exact f) at the sample iSampleMu
+  real, allocatable:: SumScat_VI(:,:), SumScatMu_VII(:,:,:), &
+       NumberS0_I(:), SeriesScat_VI(:,:), DistMuScat_VI(:,:)
+
 contains
   !============================================================================
   subroutine test_FocusedStreamingStep(IsFullIn)
@@ -4286,6 +4430,75 @@ contains
     UseFocusing = .false.
 
   end subroutine test_FocusedFocusingMu96
+  !============================================================================
+  subroutine test_FocusedScatterStep(IsFullIn)
+
+    ! Pitch-angle scattering alone (see the module header): the release of
+    ! the focusing test on the Parker spiral, then scatter_distribution of
+    ! SP_ModDiffusion with the coefficient of set_diffusion_coef, to 1 h
+    ! with steps of 4.5 s (800 steps, as in the report), 2.25 and 1.125 s
+    ! (convergence in Dt), on 80 cells in s (fast) or 440 (IsFullIn =
+    ! .true., the grid of the report). The cells in p and mu are those of
+    ! M-FLAMPA, set at compile time: nMomentum must be nP = 80 (the cells
+    ! of set_momentum_grid) and nPitchAngle even and >= 4 (48 in the
+    ! report; the exact f needs the face mu = 0), e.g. Config.pl
+    ! -g=20000,80,48.
+
+    use SP_ModSize, ONLY: nMomentum, nPitchAngle
+    use ModUtilities, ONLY: CON_stop
+
+    logical, optional, intent(in):: IsFullIn
+
+    ! Steps of the runs (in 1 h)
+    integer, parameter:: nRun = 3, nStep_I(nRun) = [800, 1600, 3200]
+    ! Results of the runs and A1 of each run at the samples
+    real:: Result_VI(nResultScat,nRun), A1_II(0:nSample,nRun)
+    integer:: iRun
+    character(len=12):: NameStep
+    ! The size in the banner and in the file names
+    character(len=11):: NameSize
+    character(len=6):: NameFull
+    character(len=*), parameter:: NameTest = 'test_FocusedScatterStep'
+    !--------------------------------------------------------------------------
+    if(nMomentum /= nP .or. nPitchAngle < 4 .or. mod(nPitchAngle, 2) /= 0) &
+         call CON_stop(NameTest//': needs the cells in p and mu of the'// &
+         ' report, nMomentum = 80 and an even nPitchAngle >= 4: configure'// &
+         ' with ./Config.pl -g=20000,80,48')
+    call set_size(IsFullIn)
+    ! Both sizes run to 1 h
+    tFinal = 1.0
+    if(nProc > nS) call CON_stop(NameTest//': nProc > nS')
+    UseFocusing = .true.
+    call set_momentum_grid
+    call set_grid_mu_s(nPitchAngle)
+    ! The cells in s of this processor
+    iSFirst = 1 + (iProc*nS)/nProc
+    iSLast = ((iProc + 1)*nS)/nProc
+    call set_scatter_line
+    call set_scatter_modes(nFineMu, DeltaMu, ModeExact)
+    call set_scatter_modes(1, DeltaMu, ModeSemi)
+    call set_scatter_modes(nFineMu, MuFloorReport, ModeReport)
+    NameSize = ', fast size'
+    NameFull = '_'
+    if(IsFull)then
+       NameSize = ''
+       NameFull = '_full_'
+    end if
+    call print_scatter_setup(NameTest//': steps of 4.5, 2.25 and'// &
+         ' 1.125 s'//trim(NameSize))
+    do iRun = 1, nRun
+       write(NameStep,'(i0)') nStep_I(iRun)
+       call run_scatter(nStep_I(iRun), &
+            NameTest//trim(NameFull)//trim(NameStep), Result_VI(:,iRun))
+       A1_II(:,iRun) = SeriesScat_VI(2,:)
+    end do
+    call print_scatter_tables(nStep_I, Result_VI, A1_II)
+    call check_scatter(NameTest, Result_VI)
+    UseFocusing = .false.
+    deallocate(RateScat_II, RateReport_II, SumScat_VI, SumScatMu_VII, &
+         NumberS0_I, SeriesScat_VI, DistMuScat_VI)
+
+  end subroutine test_FocusedScatterStep
   !============================================================================
   subroutine set_size(IsFullIn)
 
@@ -5354,6 +5567,759 @@ contains
 
   end subroutine check_runs
   !============================================================================
+  subroutine set_scatter_line
+
+    ! M-FLAMPA for the scattering test, as in a run, on this processor:
+    ! - the units and the momentum grid (init of SP_ModUnit and of
+    !   SP_ModDistribution, first call only). Cell iP of M-FLAMPA has its
+    !   center at p_inj*exp(iP*dLogP) and its faces half a cell from it,
+    !   so EnergyInjIo and EnergyMaxIo, the kinetic energies (keV) of
+    !   p_inj = PMin*exp(-dLogP/2) and of PMax*exp(-dLogP/2), with
+    !   dLogP = log(PMax/PMin)/nP, give the cells of set_momentum_grid
+    !   (checked to 1e-4 in ln p: the constants of ModConst differ);
+    ! - the mean free path: #USEFIXEDMFPUPSTREAM with lambda0 = 0.5 au,
+    !   read by read_param of SP_ModDiffusion from a file that is written
+    !   here and deleted after reading (first call only);
+    ! - one field line with nX = iSLast - iSFirst + 2 nodes: first a node
+    !   at r = rNodeShock = 0.01 au, the shock of set_diffusion_coef, then
+    !   the cells iSFirst to iSLast, with r at the cell centers. Beyond
+    !   1.1*r of the shock, i.e. at all cells, the coefficient of
+    !   #USEFIXEDMFPUPSTREAM replaces that of the turbulence (sokolov2004,
+    !   which needs waves > 0: 1 J/m**3 here). Distribution_CB holds f at
+    !   these nodes (f = 0 at the first node);
+    ! - set_diffusion_coef (CoefLambdaMuMu_II = lambda_mumu), then the
+    !   rates of D_mumu of the cells, RateScat_II as in
+    !   scatter_distribution_c, and RateReport_II as in the report: the
+    !   average of v*(p*c/1 GeV)**(-1/3) over the cell in p (weight
+    !   p**2*dp, nGaussP0 nodes, as Speed_I) times 27/(14*lambda0*r).
+    ! The floor of D_mumu acts on the faces with v*|mu| < 10*V_A: the test
+    ! stops if that would include a face other than mu = 0.
+
+    use ModConst, ONLY: cAu, cMu, cAtomicMass, cProtonMass, cLightSpeed
+    use ModIoUnit, ONLY: UnitTmp_
+    use ModReadParam, ONLY: read_file, read_init, read_line, &
+         read_command, n_line_read, lStringLine, read_echo_set
+    use ModUtilities, ONLY: open_file, close_file, CON_stop
+    use SP_ModSize, ONLY: nVertexMax
+    use SP_ModGrid, ONLY: nLine, MhData_VIB, State_VIB, LagrID_, nMhData, &
+         nVar, R_, Wave1_, Wave2_
+    use SP_ModUnit, ONLY: init_unit => init, Io2Si_V, UnitX_
+    use SP_ModDistribution, ONLY: init_dist => init, EnergyInjIo, &
+         EnergyMaxIo, MomentumInjSi, Distribution_CB, SpeedSi_G, Momentum_G
+    use SP_ModDiffusion, ONLY: read_param_diffusion => read_param, &
+         set_diffusion_coef, CoefLambdaMuMu_II
+
+    character(len=*), parameter:: NameParamFile = 'test_scatter_PARAM.in'
+    character(len=*), parameter:: StringTab = char(9)//char(9)//char(9)
+    character(len=lStringLine):: NameCommand
+    ! B at the nodes (T) and r (au) at the cells
+    real, allocatable:: BSi_I(:), RCell_I(:)
+    ! Gauss-Legendre nodes and weights on [-1,1]
+    real:: x_I(nGaussP0), w_I(nGaussP0)
+    real:: dLogP, LnP, p, Weight, RateReport, AlfvenSpeed
+    integer:: nX, iP, k, l
+    character(len=*), parameter:: NameSub = 'set_scatter_line'
+    !--------------------------------------------------------------------------
+    if(.not.IsScatterInit)then
+       call init_unit
+       if(allocated(Distribution_CB)) call CON_stop(NameSub// &
+            ': the momentum grid of M-FLAMPA is set already;'// &
+            ' run the scattering test alone')
+       dLogP = log(PMax/PMin)/nP
+       EnergyInjIo = 1000*kinetic(PMin*exp(-0.5*dLogP))
+       EnergyMaxIo = 1000*kinetic(PMax*exp(-0.5*dLogP))
+       ! The grids of M-FLAMPA, with no lines
+       nLine = 0
+       call init_dist
+       if(iProc == 0)then
+          call open_file(File=NameParamFile, NameCaller=NameSub)
+          write(UnitTmp_,'(a)') '#USEFIXEDMFPUPSTREAM'
+          write(UnitTmp_,'(a)') 'T'//StringTab// &
+               'UseFixedMeanFreePathUpstream'
+          write(UnitTmp_,'(es22.15,a)') Lambda0Scat, &
+               StringTab//'MeanFreePath0InAu'
+          call close_file(NameCaller=NameSub)
+       end if
+       ! Quiet, as in set_param_line of ModTestDperp
+       call read_file(NameParamFile, iComm, IsVerbose=.false.)
+       call read_echo_set(.false.)
+       if(iProc == 0)then
+          call open_file(File=NameParamFile, Status='old', &
+               NameCaller=NameSub)
+          call close_file(Status='delete', NameCaller=NameSub)
+       end if
+       call read_init(nLineIn=n_line_read())
+       do
+          if(.not.read_line()) EXIT
+          if(.not.read_command(NameCommand)) CYCLE
+          select case(NameCommand)
+          case('#USEFIXEDMFPUPSTREAM')
+             call read_param_diffusion(NameCommand)
+          case default
+             call CON_stop(NameSub//': unknown command '//NameCommand)
+          end select
+       end do
+       IsScatterInit = .true.
+    end if
+    do iP = 1, nP
+       LnP = log(MomentumInjSi*Momentum_G(iP) &
+            /(cProtonMass*cLightSpeed*p10))
+       if(abs(LnP - 0.5*(LnPFace_I(iP-1) + LnPFace_I(iP))) > 1e-4) &
+            call CON_stop(NameSub// &
+            ': the cells in p differ from set_momentum_grid')
+    end do
+    AlfvenSpeed = BPlasmaSi/sqrt(cMu*nPlasmaSi*cAtomicMass)
+    if(minval(SpeedSi_G(1:nP))*DeltaMu < 10*AlfvenSpeed) &
+         call CON_stop(NameSub//': the floor of D_mumu would act beyond'// &
+         ' mu = 0 (V_A too large)')
+    nX = iSLast - iSFirst + 2
+    if(nX > nVertexMax) call CON_stop(NameSub//': nVertexMax < nS + 1')
+    allocate(MhData_VIB(LagrID_:nMhData,nX,1), &
+         State_VIB(nMhData+1:nVar,nX,1), BSi_I(nX), RCell_I(nX-1))
+    MhData_VIB = 0.0; State_VIB = 0.0
+    MhData_VIB(Wave1_:Wave2_,:,1) = 1.0
+    State_VIB(R_,1,1) = rNodeShock*cAu/Io2Si_V(UnitX_)
+    do k = 2, nX
+       RCell_I(k-1) = radius(SCell_I(iSFirst+k-2))
+       State_VIB(R_,k,1) = RCell_I(k-1)*cAu/Io2Si_V(UnitX_)
+    end do
+    BSi_I = BPlasmaSi
+    call set_diffusion_coef(1, nX, 1, BSi_I)
+    if(allocated(RateScat_II)) deallocate(RateScat_II, RateReport_II)
+    allocate(RateScat_II(nX-1,nP), RateReport_II(nX-1,nP))
+    call gauss_legendre(nGaussP0, x_I, w_I)
+    do iP = 1, nP
+       RateScat_II(:,iP) = SpeedSi_G(iP) &
+            /(CoefLambdaMuMu_II(2:nX,iP)*Momentum_G(iP))
+       ! The report: speed in au/h, lambda0 in au, r in au, rate in 1/s
+       RateReport = 0.0
+       do l = 1, nGaussP0
+          LnP = 0.5*(LnPFace_I(iP-1) + LnPFace_I(iP) &
+               + (LnPFace_I(iP) - LnPFace_I(iP-1))*x_I(l))
+          p = exp(LnP)
+          Weight = 0.5*(LnPFace_I(iP) - LnPFace_I(iP-1))*w_I(l)*p**3 &
+               /DeltaQ_I(iP)
+          RateReport = RateReport &
+               + Weight*speed(p)*(cRestMeV*p10*p/1000)**(-1.0/3)
+       end do
+       RateReport_II(:,iP) = RateReport*27/(14*Lambda0Scat) &
+            /(3600*RCell_I)
+    end do
+    deallocate(MhData_VIB, State_VIB, BSi_I, RCell_I)
+    if(allocated(Distribution_CB)) deallocate(Distribution_CB)
+    allocate(Distribution_CB(0:nP+1,nMu,nX,1))
+
+  end subroutine set_scatter_line
+  !============================================================================
+  subroutine set_scatter_modes(nFine, MuFloor, Mode)
+
+    ! Eigenmodes of the anisotropy g = f/fIso - 1 of a cell in (s, p),
+    !
+    !   dg/dtau = d/dmu(Phi*dg/dmu),  Phi = (1 - z**2)*z**(2/3),
+    !   z = max(|mu|, MuFloor),
+    !
+    ! with no flux at mu = -1 and 1 (Phi = 0 there), on nFine uniform cells
+    ! per cell of M-FLAMPA (nFine = 1: the cells of M-FLAMPA). Phi is even
+    ! and g = Tilt*mu at tau = 0 is odd, so g stays odd: the modes are
+    ! those of the half mu > 0 (n = nMu/2*nFine cells of width dmu =
+    ! DeltaMu/nFine, faces mu_i = i*dmu) with g = 0 at mu = 0, i.e. with
+    ! the cell beyond mu = 0 at -g_1. With Phi_i at the faces,
+    !
+    !   dg_i/dtau = -(T g)_i,
+    !   (T g)_i = (Phi_i-1*(g_i - g_i-1) - Phi_i*(g_i+1 - g_i))/dmu**2,
+    !
+    ! where g_0 = -g_1 (the face mu = 0 counts twice in the first row) and
+    ! Phi_n = 0. T is symmetric tridiagonal; with its eigenvalues Rate_k
+    ! and orthonormal eigenvectors V_k (eigen_tridiag),
+    !
+    !   g(tau) = sum_k Coef_k*exp(-Rate_k*tau)*V_k,  Coef_k = V_k.g(0),
+    !
+    ! with g(0) = Tilt*mu at the cell centers (the cell averages). Mode
+    ! gets Rate_I, Coef_I, the averages Avg_II of V_k over the cells of
+    ! M-FLAMPA with mu > 0 (the cell averages of g there), and Moment_I =
+    ! 2*sum(mu*Avg) over these cells (cell centers), the sum of mu*g over
+    ! all cells (mu*g is even).
+
+    integer, intent(in):: nFine
+    real, intent(in):: MuFloor
+    type(ModeType), intent(inout):: Mode
+
+    ! Phi at the faces, the diagonal and off-diagonal of T, g(0) and the
+    ! eigenvectors
+    real, allocatable:: Phi_I(:), Diag_I(:), Off_I(:), Init_I(:), &
+         Vector_II(:,:)
+    real:: dMu
+    integer:: n, nHalf, i, iMode
+    !--------------------------------------------------------------------------
+    nHalf = nMu/2
+    n = nHalf*nFine
+    dMu = DeltaMu/nFine
+    if(allocated(Mode%Rate_I)) deallocate(Mode%Rate_I, Mode%Coef_I, &
+         Mode%Avg_II, Mode%Moment_I)
+    allocate(Mode%Rate_I(n), Mode%Coef_I(n), Mode%Avg_II(nHalf,n), &
+         Mode%Moment_I(n))
+    allocate(Phi_I(0:n), Diag_I(n), Off_I(n-1), Init_I(n), Vector_II(n,n))
+    do i = 0, n - 1
+       Phi_I(i) = phi_mu(i*dMu, MuFloor)
+    end do
+    Phi_I(n) = 0.0
+    Diag_I(1) = (2*Phi_I(0) + Phi_I(1))/dMu**2
+    do i = 2, n
+       Diag_I(i) = (Phi_I(i-1) + Phi_I(i))/dMu**2
+    end do
+    Off_I = -Phi_I(1:n-1)/dMu**2
+    call eigen_tridiag(n, Diag_I, Off_I, Mode%Rate_I, Vector_II)
+    do i = 1, n
+       Init_I(i) = Tilt*(i - 0.5)*dMu
+    end do
+    Mode%Coef_I = matmul(Init_I, Vector_II)
+    do iMode = 1, n
+       Mode%Avg_II(:,iMode) = &
+            sum(reshape(Vector_II(:,iMode), [nFine, nHalf]), DIM=1)/nFine
+    end do
+    Mode%Moment_I = 2*matmul(MuCell_I(nHalf+1:nMu), Mode%Avg_II)
+    deallocate(Phi_I, Diag_I, Off_I, Init_I, Vector_II)
+
+  end subroutine set_scatter_modes
+  !============================================================================
+  subroutine get_aniso(Mode, Tau, Aniso_I)
+
+    ! The cell averages of g in the cells of M-FLAMPA with mu > 0 at tau,
+    ! from the modes Mode: the sum of Coef_k*exp(-Rate_k*tau)*Avg_k over
+    ! the modes with Rate_k*tau <= ExpCutMode (the rates ascend)
+
+    type(ModeType), intent(in):: Mode
+    real, intent(in):: Tau
+    real, intent(out):: Aniso_I(:)
+
+    integer:: iMode
+    !--------------------------------------------------------------------------
+    Aniso_I = 0.0
+    do iMode = 1, size(Mode%Rate_I)
+       if(Mode%Rate_I(iMode)*Tau > ExpCutMode) EXIT
+       Aniso_I = Aniso_I + Mode%Coef_I(iMode) &
+            *exp(-Mode%Rate_I(iMode)*Tau)*Mode%Avg_II(:,iMode)
+    end do
+
+  end subroutine get_aniso
+  !============================================================================
+  real function moment_sum(Mode, Tau)
+
+    ! The sum of mu*g over the cells of M-FLAMPA at tau (cell centers),
+    ! from the moments of the modes Mode (see get_aniso)
+
+    type(ModeType), intent(in):: Mode
+    real, intent(in):: Tau
+
+    integer:: iMode
+    !--------------------------------------------------------------------------
+    moment_sum = 0.0
+    do iMode = 1, size(Mode%Rate_I)
+       if(Mode%Rate_I(iMode)*Tau > ExpCutMode) EXIT
+       moment_sum = moment_sum + Mode%Coef_I(iMode) &
+            *exp(-Mode%Rate_I(iMode)*Tau)*Mode%Moment_I(iMode)
+    end do
+
+  end function moment_sum
+  !============================================================================
+  subroutine print_scatter_setup(NameTitle)
+
+    ! Processor 0: the banner NameTitle and the setup of the scattering
+    ! test, with the floor of D_mumu and the factor p_inj/p of the routine
+    ! at the lowest, 10 MeV and highest cells with S > 0
+
+    use SP_ModDistribution, ONLY: Momentum_G
+
+    character(len=*), intent(in):: NameTitle
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    write(*,'(/,4x,a,/,4x,a)') NameTitle, repeat('-', len(NameTitle))
+    write(*,'(a)') ' scattering alone: Parker spiral, no streaming,'// &
+         ' focusing or plasma terms;'
+    write(*,'(a)') ' df/dt = d/dmu(D_mumu*df/dmu) by scatter_distribution'// &
+         ' of M-FLAMPA, with'
+    write(*,'(a)') ' D_mumu = v/(lambda_mumu*p/p_inj)*(1 - mu**2)*'// &
+         '|mu|**(2/3) (set_diffusion_coef),'
+    write(*,'(a)') ' lambda_mumu = (14/27)*0.5 au*(r/1 au)*(p*c/1 GeV)'// &
+         '**(1/3), t = 0 to 1 h;'
+    write(*,'(a)') ' exact f: eigenmodes in mu on 25 times finer cells;'// &
+         ' s in au, p in p10 (10 MeV)'
+    write(*,'(a)') ' f0 = S(p)*(1 + 0.6*mu)*exp(-(s - 0.1)**2/'// &
+         '(2*0.02**2)),'
+    write(*,'(a)') ' S = exp(1 - 1/(1 - z**2)), z = ln(p)/0.35;'// &
+         ' 80 log cells in p (0.27 to 1.5),'
+    write(*,'(1x,i0,a,i0,a)') nS, ' cells in s '//trim(NameRangeS)// &
+         ', ', nMu, ' cells in mu; Dt = 1 h/nStep'
+    write(*,'(a,f7.4,a,f6.4,a,f7.4,a)') ' floor of D_mumu: ', &
+         phi_mu(0.0, DeltaMu), ' below |mu| = ', DeltaMu, &
+         ' (report: ', phi_mu(0.0, MuFloorReport), ' below 0.05)'
+    write(*,'(a,3(f6.3,a,f5.1,a))') ' p_inj/p:', 1/Momentum_G(iPMin), &
+         ' (', Energy_I(iPMin), ' MeV),', 1/Momentum_G(iBand), ' (', &
+         Energy_I(iBand), ' MeV),', 1/Momentum_G(iPMax), ' (', &
+         Energy_I(iPMax), ' MeV)'
+
+  end subroutine print_scatter_setup
+  !============================================================================
+  subroutine run_scatter(nStep, NameFile, Result_V)
+
+    ! One run with nStep steps of Dt = tFinal/nStep: f0 as in
+    ! set_initial_f (with cFloor) in Distribution_CB, then at each step
+    ! scatter_distribution of SP_ModDiffusion (scatter_distribution_s, a
+    ! global Dt; the plasma n and B at the nodes). It makes one implicit
+    ! (backward Euler) step in each cell in (s, p): with d_j =
+    ! D_mumu*Dt/dmu**2 on the face j between the cells j and j+1 in mu
+    ! (d_0 = d_nMu = 0, no flux at mu = -1 and 1),
+    !
+    !   f_j - d_j*(f_j+1 - f_j) + d_j-1*(f_j - f_j-1) = f_j(old),
+    !
+    ! solved by the Thomas algorithm (tridiag of SP_ModDiffusion). The
+    ! columns of the matrix add up to 1, so sum(f_j) stays (to round-off);
+    ! it is an M-matrix, so f stays >= 0 for any Dt; the error is of first
+    ! order in Dt. Every nStep/nSample steps (0.01 h) the sums and the
+    ! series (add_scatter_sums), at t = 0 and every quarter of the run one
+    ! line (show_scatter_progress), min f after every step. Result_V: see
+    ! nResultScat. If iProc = 0, writes NameFile.out and NameFile_mu.out.
+
+    use SP_ModDistribution, ONLY: Distribution_CB
+    use SP_ModDiffusion, ONLY: scatter_distribution
+
+    integer, intent(in):: nStep
+    character(len=*), intent(in):: NameFile
+    real, intent(out):: Result_V(nResultScat)
+
+    ! Number density (m**-3) and B (T) at the nodes of the line
+    real:: nSi_I(iSLast-iSFirst+2), BSi_I(iSLast-iSFirst+2)
+    real:: DtSi, CpuTime
+    integer:: nX, j, k, iStep, iSample
+    !--------------------------------------------------------------------------
+    nX = iSLast - iSFirst + 2
+    nSi_I = nPlasmaSi; BSi_I = BPlasmaSi
+    DtSi = 3600*tFinal/nStep
+    if(.not.allocated(SumScat_VI)) allocate(SumScat_VI(9,nS), &
+         SumScatMu_VII(2,nMu,nS), NumberS0_I(nS), &
+         SeriesScat_VI(nSeriesScat,0:nSample), DistMuScat_VI(2,nMu))
+    DistrMin = 0.0
+    Distribution_CB = 0.0
+    do k = 2, nX
+       do j = 1, nMu
+          Distribution_CB(1:nP,j,k,1) = Spectrum_I*(1 + Tilt*MuCell_I(j)) &
+               *Pulse_I(iSFirst+k-2) + cFloor
+       end do
+    end do
+    call MPI_barrier(iComm, iError)
+    CpuTime = MPI_wtime()
+    call add_scatter_sums(0)
+    call show_scatter_progress(0, nStep)
+    do iStep = 1, nStep
+       call scatter_distribution(1, nX, nSi_I, BSi_I, DtSi)
+       DistrMin = min(DistrMin, minval(Distribution_CB(1:nP,:,2:nX,1)))
+       if(mod(iStep*nSample, nStep) /= 0) CYCLE
+       iSample = (iStep*nSample)/nStep
+       call add_scatter_sums(iSample)
+       if(mod(4*iSample, nSample) == 0) &
+            call show_scatter_progress(iSample, nStep)
+    end do
+    CpuTime = MPI_wtime() - CpuTime
+    call get_scatter_results(CpuTime, Result_V)
+    if(iProc == 0) call save_scatter_files(NameFile, nStep)
+
+  end subroutine run_scatter
+  !============================================================================
+  subroutine add_scatter_sums(iSample)
+
+    ! Sample iSample, at t = iSample*0.01 h. For each cell in s of this
+    ! processor, the sums over p and mu with the volumes V =
+    ! d(p**3/3)*dmu*int(ds/B) (as in add_sums) of V*f, V*mu*f, V*mu*fExact,
+    ! V*mu*fSemi, V*mu*fReport, V*|f - fExact|, V*|fExact|, V*|f - fSemi|
+    ! and V*|fSemi|, and per cell in mu of V*f and V*fExact (mu at the cell
+    ! centers). fExact, fSemi and fReport are fIso + S*G*g with fIso = S*G
+    ! + cFloor and g from the modes at tau = Rate*t of the cell (fReport
+    ! only for the sum of mu*f, from the moments). All processors add
+    ! these up per cell in s (each cell is on one processor), then over s
+    ! in a fixed order: the series of the sample (see nSeriesScat), and at
+    ! iSampleMu the distribution in mu.
+
+    use SP_ModDistribution, ONLY: Distribution_CB
+
+    integer, intent(in):: iSample
+
+    ! f, exact f and fSemi of one cell in (s, p), and g in the cells with
+    ! mu > 0
+    real:: Distr_I(nMu), Exact_I(nMu), Semi_I(nMu), Aniso_I(nMu/2)
+    ! The time (s), V, S*G and fIso of a cell, the sum of mu*fReport/V,
+    ! and the number of protons at t = 0 and now
+    real:: Time, Volume, Amplitude, DistrIso, SumMuReport, Number0, Number
+    integer:: iS, k, iP, nHalf
+    !--------------------------------------------------------------------------
+    nHalf = nMu/2
+    Time = 3600*tFinal*iSample/nSample
+    SumScat_VI = 0.0; SumScatMu_VII = 0.0
+    do iS = iSFirst, iSLast
+       k = iS - iSFirst + 1
+       do iP = 1, nP
+          Volume = DeltaQ_I(iP)*DeltaMu*DeltaS*RelVolume_I(iS)
+          Distr_I = Distribution_CB(iP,:,k+1,1)
+          ! S*G, or 0 if S or G is below AnisoMin: then S*G + cFloor =
+          ! cFloor, and the product could underflow in the tail of G
+          Amplitude = 0.0
+          if(min(Spectrum_I(iP), Pulse_I(iS)) > AnisoMin) &
+               Amplitude = Spectrum_I(iP)*Pulse_I(iS)
+          DistrIso = Amplitude + cFloor
+          Exact_I = DistrIso; Semi_I = DistrIso; SumMuReport = 0.0
+          if(Amplitude > AnisoMin)then
+             call get_aniso(ModeExact, Time*RateScat_II(k,iP), Aniso_I)
+             Exact_I(nHalf+1:nMu) = DistrIso + Amplitude*Aniso_I
+             Exact_I(nHalf:1:-1) = DistrIso - Amplitude*Aniso_I
+             call get_aniso(ModeSemi, Time*RateScat_II(k,iP), Aniso_I)
+             Semi_I(nHalf+1:nMu) = DistrIso + Amplitude*Aniso_I
+             Semi_I(nHalf:1:-1) = DistrIso - Amplitude*Aniso_I
+             SumMuReport = Amplitude &
+                  *moment_sum(ModeReport, Time*RateReport_II(k,iP))
+          end if
+          SumScat_VI(:,iS) = SumScat_VI(:,iS) + Volume*[sum(Distr_I), &
+               sum(MuCell_I*Distr_I), sum(MuCell_I*Exact_I), &
+               sum(MuCell_I*Semi_I), SumMuReport, &
+               sum(abs(Distr_I - Exact_I)), sum(abs(Exact_I)), &
+               sum(abs(Distr_I - Semi_I)), sum(abs(Semi_I))]
+          SumScatMu_VII(1,:,iS) = SumScatMu_VII(1,:,iS) + Volume*Distr_I
+          SumScatMu_VII(2,:,iS) = SumScatMu_VII(2,:,iS) + Volume*Exact_I
+       end do
+    end do
+    call MPI_allreduce(MPI_IN_PLACE, SumScat_VI, size(SumScat_VI), &
+         MPI_REAL, MPI_SUM, iComm, iError)
+    call MPI_allreduce(MPI_IN_PLACE, SumScatMu_VII, size(SumScatMu_VII), &
+         MPI_REAL, MPI_SUM, iComm, iError)
+    call MPI_allreduce(MPI_IN_PLACE, DistrMin, 1, MPI_REAL, MPI_MIN, &
+         iComm, iError)
+    if(iSample == 0) NumberS0_I = SumScat_VI(1,:)
+    Number0 = sum(NumberS0_I)
+    Number = sum(SumScat_VI(1,:))
+    SeriesScat_VI(1,iSample) = Number/Number0 - 1
+    SeriesScat_VI(2,iSample) = 3*sum(SumScat_VI(2,:))/Number
+    SeriesScat_VI(3,iSample) = 3*sum(SumScat_VI(3,:))/sum(SumScat_VI(7,:))
+    SeriesScat_VI(4,iSample) = 3*sum(SumScat_VI(4,:))/sum(SumScat_VI(9,:))
+    SeriesScat_VI(5,iSample) = 3*sum(SumScat_VI(5,:))/Number0
+    SeriesScat_VI(6,iSample) = sum(SumScat_VI(6,:))/sum(SumScat_VI(7,:))
+    SeriesScat_VI(7,iSample) = sum(SumScat_VI(8,:))/sum(SumScat_VI(9,:))
+    SeriesScat_VI(8,iSample) = sum(abs(sum(SumScatMu_VII(1,:,:) &
+         - SumScatMu_VII(2,:,:), DIM=2)))/sum(SumScatMu_VII(2,:,:))
+    SeriesScat_VI(9,iSample) = sum(abs(SumScat_VI(1,:) - NumberS0_I)) &
+         /Number0
+    SeriesScat_VI(10,iSample) = DistrMin
+    if(iSample == iSampleMu) &
+         DistMuScat_VI = sum(SumScatMu_VII, DIM=3)/Number0
+
+  end subroutine add_scatter_sums
+  !============================================================================
+  subroutine show_scatter_progress(iSample, nStep)
+
+    ! Processor 0: one line of the series at the sample iSample of the run
+    ! with nStep steps (after a header at t = 0): N/N0 - 1, A1 and exact
+    ! A1, min f since t = 0 (0 if larger) and L1
+
+    integer, intent(in):: iSample, nStep
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    if(iSample == 0) write(*,'(a)') &
+         ' nMu nStep    t[h]    N/N0-1        A1     exact     min f'// &
+         '        L1'
+    write(*,'(i4,i6,f8.4,es10.2,2f10.6,2es10.2)') nMu, nStep, &
+         tFinal*iSample/nSample, SeriesScat_VI(1,iSample), &
+         SeriesScat_VI(2:3,iSample), SeriesScat_VI(10,iSample), &
+         SeriesScat_VI(6,iSample)
+
+  end subroutine show_scatter_progress
+  !============================================================================
+  subroutine get_scatter_results(CpuTime, Result_V)
+
+    ! Result_V (see nResultScat) of a run with the wall time CpuTime, from
+    ! the series of its samples. A1 of fSemi minus A1 exact is the error of
+    ! the cells in mu, and L1_t (f against fSemi) that of the time step.
+
+    real, intent(in):: CpuTime
+    real, intent(out):: Result_V(nResultScat)
+
+    integer:: i
+    !--------------------------------------------------------------------------
+    Result_V(1) = maxval(abs(SeriesScat_VI(1,:)))
+    Result_V(2) = DistrMin
+    Result_V(3) = maxval(SeriesScat_VI(6,:))
+    Result_V(4) = tFinal*(maxloc(SeriesScat_VI(6,:), DIM=1) - 1)/nSample
+    Result_V(5) = maxval(SeriesScat_VI(8,:))
+    Result_V(6) = maxval(SeriesScat_VI(9,:))
+    Result_V(7) = maxval(SeriesScat_VI(7,:))
+    Result_V(8) = maxval(abs(SeriesScat_VI(2,:) - SeriesScat_VI(3,:)))
+    Result_V(9) = tFinal*(maxloc(abs(SeriesScat_VI(2,:) &
+         - SeriesScat_VI(3,:)), DIM=1) - 1)/nSample
+    do i = 1, 4
+       Result_V(9+i) = cross_time(SeriesScat_VI(1+i,:))
+    end do
+    Result_V(14) = maxval(abs(SeriesScat_VI(4,:) - SeriesScat_VI(3,:)))
+    Result_V(15) = CpuTime
+
+  end subroutine get_scatter_results
+  !============================================================================
+  real function cross_time(A1_I)
+
+    ! The time (h) when A1_I (samples 0 to nSample) first falls below
+    ! A1Cross, log-linear between two samples (linear if A1 <= 0 at the
+    ! second); -1 if it does not
+
+    real, intent(in):: A1_I(0:)
+
+    integer:: i
+    !--------------------------------------------------------------------------
+    cross_time = -1.0
+    do i = 1, nSample
+       if(A1_I(i) < A1Cross) EXIT
+    end do
+    if(i > nSample) RETURN
+    if(A1_I(i) > 0.0)then
+       cross_time = tFinal*(i - 1 + log(A1_I(i-1)/A1Cross) &
+            /log(A1_I(i-1)/A1_I(i)))/nSample
+    else
+       cross_time = tFinal*(i - 1 + (A1_I(i-1) - A1Cross) &
+            /(A1_I(i-1) - A1_I(i)))/nSample
+    end if
+
+  end function cross_time
+  !============================================================================
+  subroutine save_scatter_files(NameFile, nStep)
+
+    ! The files of a scattering run with nStep steps:
+    !   NameFile.out     t, A1 (f, exact f, fSemi, the report), N/N0 - 1,
+    !                    L1 and L1_t at the samples (every 0.01 h)
+    !   NameFile_mu.out  mu, dN/(N0*dmu) (f and exact f) at 0.05 h
+    ! NameFile = test_FocusedScatterStep_<nStep> (fast size) or
+    ! test_FocusedScatterStep_full_<nStep> (full size).
+
+    character(len=*), intent(in):: NameFile
+    integer, intent(in):: nStep
+
+    ! The times of the samples and the series in the file
+    real:: Time_I(0:nSample), Plot_VI(7,0:nSample)
+    integer:: i
+    !--------------------------------------------------------------------------
+    do i = 0, nSample
+       Time_I(i) = tFinal*i/nSample
+    end do
+    Plot_VI(1:4,:) = SeriesScat_VI(2:5,:)
+    Plot_VI(5,:) = SeriesScat_VI(1,:)
+    Plot_VI(6:7,:) = SeriesScat_VI(6:7,:)
+    call save_plot_file(NameFile=NameFile//'.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
+         ': A1 (f, exact f, f exact in time, report), N/N0 - 1, L1,'// &
+         ' L1 of the time step; t in h', &
+         NameVarIn='t A1 A1Exact A1Semi A1Report dN L1 L1t', &
+         Coord1In_I=Time_I, VarIn_VI=Plot_VI)
+    call save_plot_file(NameFile=NameFile//'_mu.out', TypeFileIn='ascii', &
+         TimeIn=Time_I(iSampleMu), nStepIn=(nStep*iSampleMu)/nSample, &
+         StringHeaderIn=NameFile//': dN/(N0*dmu) (f, exact f) at 0.05 h', &
+         NameVarIn='mu G GExact', Coord1In_I=MuCell_I, &
+         VarIn_VI=DistMuScat_VI/DeltaMu)
+
+  end subroutine save_scatter_files
+  !============================================================================
+  subroutine print_scatter_tables(nStep_I, Result_VI, A1_II)
+
+    ! Processor 0: the tables of the scattering runs (nStep_I steps, one
+    ! row per run): wall time, step, max |N/N0 - 1| and min f; the largest
+    ! L1 over the samples with its reference value and time, L1_mu, L1_s,
+    ! L1_t and the ratio of L1_t to that of the next run; the largest
+    ! |A1 - A1 exact| with its reference value and time, and the time when
+    ! A1 falls below 0.01; then A1 (each run A1_II, fSemi, exact f and the
+    ! report) at some of the samples
+
+    integer, intent(in):: nStep_I(:)
+    real, intent(in):: Result_VI(:,:), A1_II(0:,:)
+
+    ! Samples in the table of A1
+    integer, parameter:: iSample_I(13) = &
+         [0, 1, 2, 5, 10, 15, 20, 30, 40, 50, 60, 80, 100]
+    integer:: iRun, i
+    real:: Ratio
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    write(*,'(a)') ' nMu nStep wall[s]  dt[s] max|N/N0-1|     min f'
+    do iRun = 1, size(nStep_I)
+       write(*,'(i4,i6,f8.1,f7.3,es12.2,es10.2)') nMu, nStep_I(iRun), &
+            Result_VI(15,iRun), 3600*tFinal/nStep_I(iRun), &
+            Result_VI(1:2,iRun)
+    end do
+    write(*,'(a)') ' nMu nStep    max L1    ref L1 t[min]     L1_mu'// &
+         '      L1_s      L1_t  ratio'
+    do iRun = 1, size(nStep_I)
+       Ratio = 0.0
+       if(iRun < size(nStep_I)) Ratio = Result_VI(7,iRun) &
+            /Result_VI(7,iRun+1)
+       write(*,'(i4,i6,2es10.3,f7.2,3es10.2,f7.3)') nMu, nStep_I(iRun), &
+            Result_VI(3,iRun), RefL1Scat_I(iRun), 60*Result_VI(4,iRun), &
+            Result_VI(5:7,iRun), Ratio
+    end do
+    write(*,'(a)') ' nMu nStep max|A1-exact|   ref   t[min]'// &
+         '  A1 < 0.01 after [min]'
+    do iRun = 1, size(nStep_I)
+       write(*,'(i4,i6,es11.3,es10.3,f7.2,f12.3)') nMu, nStep_I(iRun), &
+            Result_VI(8,iRun), RefDA1Scat_I(iRun), 60*Result_VI(9,iRun), &
+            60*Result_VI(10,iRun)
+    end do
+    write(*,'(a,3(f8.3,a))') ' A1 < 0.01 after [min]: exact', &
+         60*Result_VI(11,1), ', fSemi', 60*Result_VI(12,1), ', report', &
+         60*Result_VI(13,1)
+    write(*,'(a,es10.3)') ' max |A1 of fSemi - exact A1| (the cells in'// &
+         ' mu):', Result_VI(14,1)
+    write(*,'(a)') ' t[min]  A1:  800 steps       1600       3200'// &
+         '      fSemi      exact     report'
+    do i = 1, size(iSample_I)
+       write(*,'(f7.1,6es11.4)') 60*tFinal*iSample_I(i)/nSample, &
+            A1_II(iSample_I(i),:), SeriesScat_VI(4,iSample_I(i)), &
+            SeriesScat_VI(3,iSample_I(i)), SeriesScat_VI(5,iSample_I(i))
+    end do
+    write(*,'(a)') ' exact f: eigenmodes in mu (25 times finer cells);'// &
+         ' fSemi: the same on the'
+    write(*,'(a)') ' cells of M-FLAMPA (the scheme exact in time);'// &
+         ' report: exact, with the D_mumu'
+    write(*,'(a)') ' of the report (no factor p_inj/p, floor below'// &
+         ' |mu| = 0.05); L1_t: f vs fSemi'
+
+  end subroutine print_scatter_tables
+  !============================================================================
+  subroutine check_scatter(NameTest, Result_VI)
+
+    ! PASS (every run): min f >= 0; |N/N0 - 1| and L1_s (the protons of
+    ! each cell in s, which keep their number) to round-off, TolNumberScat;
+    ! the largest L1 and |A1 - A1 exact| within the relative tolerance
+    ! TolL1 of their reference values RefL1Scat_I and RefDA1Scat_I; and
+    ! the error of the time step L1_t halving with Dt: the ratio of L1_t
+    ! of two runs within TolRatioScat of 2. Processor 0 prints the
+    ! tolerances and NameTest: PASS or FAIL.
+
+    character(len=*), intent(in):: NameTest
+    real, intent(in):: Result_VI(:,:)
+
+    integer:: nRun
+    logical:: IsPass
+    !--------------------------------------------------------------------------
+    if(iProc /= 0) RETURN
+    nRun = size(Result_VI, 2)
+    IsPass = all(Result_VI(2,:) >= 0.0) .and. &
+         all(Result_VI(1,:) <= TolNumberScat) .and. &
+         all(Result_VI(6,:) <= TolNumberScat) .and. &
+         all(abs(Result_VI(3,:)/RefL1Scat_I - 1) <= TolL1) .and. &
+         all(abs(Result_VI(8,:)/RefDA1Scat_I - 1) <= TolL1) .and. &
+         all(abs(Result_VI(7,1:nRun-1)/Result_VI(7,2:nRun)/2 - 1) &
+         <= TolRatioScat)
+    write(*,'(a,es8.1,a)') ' tolerances: min f >= 0, |N/N0 - 1| and'// &
+         ' L1_s <=', TolNumberScat, ','
+    write(*,'(a,f5.2,a,f5.2)') ' |max L1/ref - 1| and |max dA1/ref - 1|'// &
+         ' <=', TolL1, ', |ratio/2 - 1| <=', TolRatioScat
+    if(IsPass)then
+       write(*,'(a)') NameTest//': PASS'
+    else
+       write(*,'(a)') NameTest//': FAIL'
+    end if
+
+  end subroutine check_scatter
+  !============================================================================
+  subroutine eigen_tridiag(n, Diag_I, Off_I, Value_I, Vector_II)
+
+    ! Eigenvalues Value_I (ascending) and orthonormal eigenvectors (the
+    ! columns of Vector_II) of the real symmetric tridiagonal n x n matrix
+    ! with the diagonal Diag_I and the off-diagonal Off_I (Off_I(i) in the
+    ! rows i and i+1): the QL algorithm with implicit shifts. For each l,
+    ! the block l:m that ends at the first negligible off-diagonal element
+    ! is reduced by plane rotations (the shift is the eigenvalue of the
+    ! leading 2 x 2 block closer to its first element) until e(l) is
+    ! negligible; the rotations accumulate in Vector_II. Then a sort.
+
+    use ModUtilities, ONLY: CON_stop
+
+    integer, intent(in):: n
+    real, intent(in):: Diag_I(n), Off_I(n-1)
+    real, intent(out):: Value_I(n), Vector_II(n,n)
+
+    ! The off-diagonal (e_I(n) = 0) and a column of Vector_II
+    real:: e_I(n), Column_I(n)
+    real:: g, r, s, c, p, f, b
+    integer:: l, m, i, iIter
+    logical:: IsSplit
+    !--------------------------------------------------------------------------
+    Value_I = Diag_I
+    e_I(1:n-1) = Off_I; e_I(n) = 0.0
+    Vector_II = 0.0
+    do i = 1, n
+       Vector_II(i,i) = 1.0
+    end do
+    do l = 1, n
+       iIter = 0
+       do
+          do m = l, n - 1
+             if(abs(e_I(m)) <= &
+                  epsilon(1.0)*(abs(Value_I(m)) + abs(Value_I(m+1)))) EXIT
+          end do
+          if(m == l) EXIT
+          iIter = iIter + 1
+          if(iIter > 60) call CON_stop('eigen_tridiag: no convergence')
+          g = (Value_I(l+1) - Value_I(l))/(2*e_I(l))
+          r = hypot(g, 1.0)
+          g = Value_I(m) - Value_I(l) + e_I(l)/(g + sign(r, g))
+          s = 1.0; c = 1.0; p = 0.0
+          IsSplit = .false.
+          do i = m - 1, l, -1
+             f = s*e_I(i)
+             b = c*e_I(i)
+             r = hypot(f, g)
+             e_I(i+1) = r
+             ! The block splits at i+1 if r (>= 0) vanishes
+             IsSplit = r < tiny(r)
+             if(IsSplit)then
+                Value_I(i+1) = Value_I(i+1) - p
+                e_I(m) = 0.0
+                EXIT
+             end if
+             s = f/r
+             c = g/r
+             g = Value_I(i+1) - p
+             r = (Value_I(i) - g)*s + 2*c*b
+             p = s*r
+             Value_I(i+1) = g + p
+             g = c*r - b
+             Column_I = Vector_II(:,i+1)
+             Vector_II(:,i+1) = s*Vector_II(:,i) + c*Column_I
+             Vector_II(:,i) = c*Vector_II(:,i) - s*Column_I
+          end do
+          if(IsSplit) CYCLE
+          Value_I(l) = Value_I(l) - p
+          e_I(l) = g
+          e_I(m) = 0.0
+       end do
+    end do
+    do l = 1, n - 1
+       m = l - 1 + minloc(Value_I(l:n), DIM=1)
+       if(m == l) CYCLE
+       p = Value_I(l); Value_I(l) = Value_I(m); Value_I(m) = p
+       Column_I = Vector_II(:,l)
+       Vector_II(:,l) = Vector_II(:,m)
+       Vector_II(:,m) = Column_I
+    end do
+
+  end subroutine eigen_tridiag
+  !============================================================================
+  real function phi_mu(Mu, MuFloor)
+
+    ! The dependence of D_mumu on mu, (1 - z**2)*z**(2/3) with
+    ! z = max(|Mu|, MuFloor), as FactorMu_F and LowerLimMu of
+    ! scatter_distribution_c
+
+    real, intent(in):: Mu, MuFloor
+
+    real:: z
+    !--------------------------------------------------------------------------
+    z = max(abs(Mu), MuFloor)
+    phi_mu = (1.0 - z**2)*z**(2.0/3.0)
+
+  end function phi_mu
+  !============================================================================
   real function rms_width(Distr_I)
 
     ! Root-mean-square width in s of the profile Distr_I (size nS)
@@ -5531,7 +6497,7 @@ program test_transport
        test_FocusedIsoCompression
   use ModTestTransport, ONLY: test_FocusedStreamingStep, &
        test_FocusedStreamingMu96, test_FocusedFocusingStep, &
-       test_FocusedFocusingMu96
+       test_FocusedFocusingMu96, test_FocusedScatterStep
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -5626,6 +6592,15 @@ program test_transport
      ! processors)
      call test_FocusedFocusingStep(IsFullIn=.true.)
      call test_FocusedFocusingMu96(IsFullIn=.true.)
+  case('focused_scatter')
+     ! The scattering test of ModTestTransport in the fast size (not in
+     ! the run without a test name: it needs nPitchAngle > 1, see the
+     ! usage at the top; about 20 to 30 s on 1 processor)
+     call test_FocusedScatterStep
+  case('focused_scatter_full')
+     ! The scattering test in the full size, the grid of the report
+     ! (about 2 to 2.5 min on 1 processor, 30 to 40 s on 4)
+     call test_FocusedScatterStep(IsFullIn=.true.)
   case default
      call CON_stop('test_transport: unknown test '//trim(NameTest)// &
           '; use dperp, unisphere3d, r2sphere3d, line2sphere3d, drift, '// &
@@ -5633,7 +6608,8 @@ program test_transport
           'focused_acce, focused_betatron, focused_fermi, '// &
           'focused_isocomp, focused_stream, focused_stream_step, '// &
           'focused_stream_mu96, focused_stream_full, focused_focus, '// &
-          'focused_focus_step, focused_focus_mu96 or focused_focus_full')
+          'focused_focus_step, focused_focus_mu96, focused_focus_full, '// &
+          'focused_scatter or focused_scatter_full')
   end select
 
   call MPI_finalize(iError)
