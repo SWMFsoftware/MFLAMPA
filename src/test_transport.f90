@@ -5,8 +5,8 @@
 ! Unit and functional tests of the focused transport equation in M-FLAMPA.
 !
 ! Purpose: each test turns on one term (or a few), runs the numerical
-! solver on a simple setup with an analytic solution, and checks the
-! accuracy against the exact values. These benchmarks show that each
+! solver on a simple setup, and checks the accuracy against an analytic
+! solution or a time refinement. These benchmarks show that each
 ! term does the right physics and that the solvers are implemented right.
 !
 ! Framework: one module per term (or group of terms) with its own tests,
@@ -44,6 +44,8 @@
 !                   twice the cells in mu)
 !                   test_FocusedScatterStep (pitch-angle scattering
 !                   alone on the Parker spiral, three time steps)
+!                   test_FocusedStreamScatter (streaming and scattering
+!                   in a uniform tube, then scattering off)
 ! Each test is one subroutine that contains its own helper routines (the
 ! tests of ModTestDrift also share four routines of the module, and those
 ! of ModTestTransport share most of theirs).
@@ -60,13 +62,14 @@
 ! focused_stream_full for the two streaming tests (focused_stream_step
 ! and focused_stream_mu96 for one of them, fast), focused_focus and
 ! focused_focus_full for the two focusing tests (focused_focus_step and
-! focused_focus_mu96 for one of them, fast), and focused_scatter and
-! focused_scatter_full for the scattering test. The scattering test
-! calls the scattering routine of M-FLAMPA, whose cells in p and mu are
-! set at compile time: it needs nMomentum = 80 and an even
-! nPitchAngle >= 4 (48 as in the report),
+! focused_focus_mu96 for one of them, fast), focused_scatter and
+! focused_scatter_full for scattering alone, focused_stream_scatter and
+! focused_stream_scatter_full for streaming with scattering. Both tests
+! with scattering call the M-FLAMPA scattering routine: the cells in p
+! and mu are set at compile time. Use nMomentum = 80 and nPitchAngle = 48
+! (for scattering alone any even nPitchAngle >= 4 also works):
 !   ./Config.pl -g=20000,80,48
-! and with the default sizes (nMomentum = 100, nPitchAngle = 1) it stops
+! With the default sizes (nMomentum = 100, nPitchAngle = 1) each stops
 ! and says so. The streaming and focusing tests give the same results in
 ! both builds; for the other tests configure back with
 !   ./Config.pl -g=20000,100,1
@@ -3961,8 +3964,8 @@ end module ModTestAcceleration
 module ModTestTransport
 
   ! Tests of the focused transport of energetic particles along a magnetic
-  ! field line for a proton pulse, against exact solutions: implicit2 of
-  ! ModPoissonBracket (unchanged) for streaming and focusing, and
+  ! field line for a proton pulse, with exact or refined solutions:
+  ! implicit2 of ModPoissonBracket for streaming and focusing, and
   ! scatter_distribution of SP_ModDiffusion (unchanged) for pitch-angle
   ! scattering. The series covers the focused transport equation term by
   ! term:
@@ -3977,7 +3980,9 @@ module ModTestTransport
   !    scatter): test_FocusedScatterStep, three time steps (convergence
   !    in Dt), with the cells in p and mu of M-FLAMPA (set at compile
   !    time, see the usage at the top of the file);
-  ! 4. cooling in the solar wind: planned, in a later test.
+  ! 4. streaming and scattering without focusing: test_FocusedStreamScatter,
+  !    three time steps, then scattering off at the coarsest step;
+  ! 5. cooling in the solar wind: planned, in a later test.
   ! Each test runs in a fast default size or, with IsFullIn = .true., in
   ! the full size. The tests share the size, the grids, the initial f, the
   ! runs (run_test, run_pulse), the sums, diagnostics and norms and the
@@ -4091,6 +4096,25 @@ module ModTestTransport
   !   the solution of the scheme exact in time (fSemi): f - fSemi is the
   !   error of the time step, and fSemi - fExact that of the cells in mu.
   !
+  ! - Streaming and scattering: in the uniform tube,
+  !
+  !     df/dt + mu*v*df/ds = d/dmu(D_mumu*df/dmu).
+  !
+  !   Only the mean free path uses the radius of the corresponding point
+  !   on the spiral. The volume is ds*dmu*d(p**3/3), and there is no
+  !   focusing. Each step streams with implicit2 (time in hours), then
+  !   scatters the updated f with scatter_distribution (time in seconds),
+  !   not a joint implicit solve. Scattering conserves the number locally,
+  !   but it changes which particles reach the open ends. A1 need not
+  !   decay to zero: particles with mu < 0 can escape at the inner end.
+  !   Compare 4.5 and 2.25 s steps with 1.125 s steps on the same grid,
+  !   and switch scattering off at 4.5 s for a free-streaming control.
+  !   Fast: 160 cells in s to 0.8175 au, 0.25 h; full: 440 cells, 1 h.
+  !   Both use 80 cells in p and 48 in mu. For the two MPI layouts and
+  !   their exchange see scatter_step. Files: the profiles in s and mu
+  !   include the fine run (Ref), or the exact solution for the off run;
+  !   the _hist file gives N/N0 and A1 for the three coupled runs.
+  !
   ! Field line (UseFocusing). In a solar wind of speed u = 400 km/s from
   ! the Sun rotating at Omega (sidereal period 25.38 d), the field line is
   ! the Parker spiral: the angle psi between B and the radius has
@@ -4163,6 +4187,7 @@ module ModTestTransport
   public:: test_FocusedStreamingMu96 ! twice the cells in mu
   public:: test_FocusedFocusingStep  ! focusing: two time steps, on/off
   public:: test_FocusedFocusingMu96  ! focusing: twice the cells in mu
+  public:: test_FocusedStreamScatter
   public:: test_FocusedScatterStep   ! scattering alone: three time steps
 
   ! Proton rest energy (MeV), speed of light (au/h) and p10 in units of
@@ -4499,6 +4524,256 @@ contains
          NumberS0_I, SeriesScat_VI, DistMuScat_VI)
 
   end subroutine test_FocusedScatterStep
+  !============================================================================
+  subroutine test_FocusedStreamScatter(IsFullIn)
+
+    ! Uniform tube: first stream, then scatter at the new positions.
+    ! The reference is the same split step at Dt/4, not an exact solution.
+    ! The last run switches scattering off at the original Dt.
+
+    use SP_ModSize, ONLY: nMomentum, nPitchAngle
+    use ModUtilities, ONLY: CON_stop
+
+    logical, optional, intent(in):: IsFullIn
+    character(len=*), parameter:: NameTest = 'test_FocusedStreamScatter'
+    integer:: nStep, iRun
+    ! The final f at Dt/4 on this processor and the results at Dt,
+    ! Dt/2 and Dt/4. The off run uses the free-streaming exact solution.
+    real, allocatable:: Ref_CI(:,:,:)
+    real:: Result_VI(nResult,3), Off_V(nResult), History_VII(2,0:nSample,3)
+    character(len=12):: NameStep
+    logical:: UseKorenSave
+    !--------------------------------------------------------------------------
+    if(nMomentum /= nP .or. nPitchAngle /= 48) call CON_stop(NameTest// &
+         ': configure with ./Config.pl -g=20000,80,48')
+    call set_size(IsFullIn)
+    if(.not.IsFull)then
+       ! Twice the fast streaming interval: more time to scatter. Keep
+       ! ds and the step sizes of the full test, with room for the pulse.
+       nS = 160; SMax = 0.8175; tFinal = 0.25
+    end if
+    nStep = nint(3600*tFinal/4.5)
+    if(nProc > nS) call CON_stop(NameTest//': nProc > nS')
+    UseFocusing = .false.
+    UseKorenSave = UseKoren; UseKoren = .true.
+    call set_momentum_grid
+    call set_grid_mu_s(nPitchAngle)
+    iSFirst = 1 + iProc*nS/nProc
+    iSLast = (iProc + 1)*nS/nProc
+    call set_scatter_line
+    allocate(Ref_CI(nS,nMu,iFirst:iLast))
+    if(iProc == 0)then
+       write(*,'(/,a)') NameTest//': uniform tube, no focusing or wind'
+       write(*,'(a)') ' implicit2 then scatter_distribution, live D_mumu'
+       write(*,'(a,i0,a,f4.2,a)') ' 80 x 48 x ', nS, ' cells, t = ', &
+            tFinal, ' h; reference: 1.125 s steps on the same grid'
+    end if
+    do iRun = 3, 1, -1
+       call run_stream_scatter(nStep*2**(iRun-1), iRun == 3, Ref_CI, &
+            Result_VI(:,iRun), History_VII(:,:,iRun))
+    end do
+    if(iProc == 0) write(*,'(a)') ' scattering off: free streaming at'// &
+         ' 4.5 s vs the exact solution'
+    write(NameStep,'(i0)') nStep
+    call run_pulse(nStep, NameTest//'_'//trim(NameStep)//'_off', Off_V)
+    UseKoren = UseKorenSave
+    deallocate(Ref_CI, RateScat_II, RateReport_II)
+    if(iProc == 0) call check_stream_scatter(NameTest, nStep, &
+         Result_VI, Off_V, History_VII)
+
+  end subroutine test_FocusedStreamScatter
+  !============================================================================
+  subroutine run_stream_scatter(nStep, IsReference, Ref_CI, Result_V, &
+       History_VI)
+
+    ! Each momentum has a whole line for streaming. Scattering needs all
+    ! momenta at each position (see scatter_step). Neither changes p.
+    ! At the final time reuse the streaming norms with Ref_CI in place of
+    ! the exact f. Record N/N0 and A1 = 3*<mu> during the run as well.
+
+    use SP_ModDistribution, ONLY: Distribution_CB
+
+    integer, intent(in):: nStep
+    logical, intent(in):: IsReference
+    real, intent(inout):: Ref_CI(nS,nMu,iFirst:iLast)
+    real, intent(out):: Result_V(nResult), History_VI(2,0:nSample)
+
+    real, allocatable:: Distr_GI(:,:,:), Hamiltonian_NI(:,:,:)
+    real, allocatable:: Work_C(:,:,:), Part_VII(:,:,:)
+    real:: MuSum_I(nMu), Dt, CpuTime
+    integer:: i, iStep, iSample
+    character(len=12):: NameStep
+    !--------------------------------------------------------------------------
+    allocate(Distr_GI(-1:nS+2,-1:nMu+2,iPMin:iPMax), &
+         Hamiltonian_NI(-1:nS+1,-1:nMu+1,iFirst:iLast), &
+         Work_C(iPMin:iPMax,nMu,nS), Part_VII(2,0:nSample,nP))
+    Dt = tFinal/nStep
+    call init_sums
+    Part_VII = 0.0; Distribution_CB = 0.0
+    call MPI_barrier(iComm, iError)
+    CpuTime = MPI_wtime()
+    do i = iFirst, iLast
+       call set_initial_f(i, Distr_GI(:,:,i))
+       call set_streaming(i, Hamiltonian_NI(:,:,i))
+       call add_sums(i, Distr_GI(:,:,i))
+    end do
+    do iStep = 0, nStep
+       if(iStep > 0)then
+          do i = iFirst, iLast
+             call set_ghost_cells(Distr_GI(:,:,i))
+             call advance_streaming(Distr_GI(:,:,i), Hamiltonian_NI(:,:,i), &
+                  Dt)
+             DistrMin = min(DistrMin, minval(Distr_GI(1:nS,1:nMu,i)))
+          end do
+          call scatter_step(3600*Dt, Distr_GI, Work_C)
+          DistrMin = min(DistrMin, minval(Distr_GI(1:nS,1:nMu,iFirst:iLast)))
+       end if
+       if(mod(iStep*nSample, nStep) /= 0) CYCLE
+       iSample = iStep*nSample/nStep
+       do i = iFirst, iLast
+          MuSum_I = DeltaQ_I(i)*DeltaMu*DeltaS* &
+               sum(Distr_GI(1:nS,1:nMu,i), DIM=1)
+          Part_VII(:,iSample,i) = [sum(MuSum_I), &
+               3*dot_product(MuCell_I, MuSum_I)]
+       end do
+    end do
+    do i = iFirst, iLast
+       if(IsReference) Ref_CI(:,:,i) = Distr_GI(1:nS,1:nMu,i)
+       call add_sums(i, Distr_GI(:,:,i), Ref_CI(:,:,i))
+    end do
+    call reduce_sums
+    call MPI_allreduce(MPI_IN_PLACE, Part_VII, size(Part_VII), MPI_REAL, &
+         MPI_SUM, iComm, iError)
+    History_VI = sum(Part_VII, DIM=3)
+    History_VI(2,:) = History_VI(2,:)/History_VI(1,:)
+    History_VI(1,:) = History_VI(1,:)/sum(Sum_VI(1,:))
+    CpuTime = MPI_wtime() - CpuTime
+    call get_results(Dt, CpuTime, Result_V)
+    if(iProc /= 0) RETURN
+    write(*,'(i6,a,f6.3,a,2f12.8,a,f7.2,a)') nStep, ' steps of ', &
+         3600*Dt, ' s: N/N0, A1 =', History_VI(:,nSample), &
+         '  wall time ', CpuTime, ' s'
+    if(IsReference) RETURN
+    write(NameStep,'(i0)') nStep
+    call save_files('test_FocusedStreamScatter_'//trim(NameStep), &
+         nStep, IsRefIn=.true.)
+
+  end subroutine run_stream_scatter
+  !============================================================================
+  subroutine scatter_step(DtSi, Distr_GI, Work_C)
+
+    ! Streaming needs whole lines and scattering needs all momenta. Each
+    ! processor streams its block of p, then scatters its block of s.
+    ! Gather the independent slabs along the last index in each layout.
+    ! No interpolation or summation; the two small grids are replicated.
+
+    use SP_ModDistribution, ONLY: Distribution_CB
+    use SP_ModDiffusion, ONLY: scatter_distribution
+
+    real, intent(in):: DtSi
+    real, intent(inout):: Distr_GI(-1:nS+2,-1:nMu+2,iPMin:iPMax)
+    real, intent(out):: Work_C(iPMin:iPMax,nMu,nS)
+
+    real:: nSi_I(iSLast-iSFirst+2), BSi_I(iSLast-iSFirst+2)
+    integer:: i, nX
+    !--------------------------------------------------------------------------
+    nX = iSLast - iSFirst + 2
+    if(nProc > 1) call gather_blocks(Distr_GI)
+    ! The first node of set_scatter_line is a dummy, not a physical cell.
+    do i = iPMin, iPMax
+       Distribution_CB(i,:,2:nX,1) = &
+            transpose(Distr_GI(iSFirst:iSLast,1:nMu,i))
+    end do
+    nSi_I = nPlasmaSi; BSi_I = BPlasmaSi
+    call scatter_distribution(1, nX, nSi_I, BSi_I, DtSi)
+    Work_C(:,:,iSFirst:iSLast) = Distribution_CB(iPMin:iPMax,:,2:nX,1)
+    if(nProc > 1) call gather_blocks(Work_C)
+    do i = iFirst, iLast
+       Distr_GI(1:nS,1:nMu,i) = transpose(Work_C(i,:,:))
+    end do
+
+  contains
+    !==========================================================================
+    subroutine gather_blocks(Data_C)
+
+      real, intent(inout):: Data_C(:,:,:)
+      integer:: nCount_I(0:nProc-1), Offset_I(0:nProc), nBlock, k
+      !------------------------------------------------------------------------
+      nBlock = size(Data_C,1)*size(Data_C,2)
+      do k = 0, nProc
+         Offset_I(k) = nBlock*(k*size(Data_C,3)/nProc)
+      end do
+      nCount_I = Offset_I(1:nProc) - Offset_I(0:nProc-1)
+      call MPI_allgatherv(MPI_IN_PLACE, 0, MPI_REAL, Data_C, nCount_I, &
+           Offset_I(0:nProc-1), MPI_REAL, iComm, iError)
+
+    end subroutine gather_blocks
+    !==========================================================================
+  end subroutine scatter_step
+  !============================================================================
+  subroutine check_stream_scatter(NameTest, nStep, Result_VI, Off_V, &
+       History_VII)
+
+    ! Independent checks for 80 x 48 cells in p and mu. A scalar upwind
+    ! sweep per mu with the limited Koren slope and a symmetric LDL^T
+    ! solve per s for the live D_mumu give N/N0 and A1 at the finest step
+    ! and L1, L1_s and L1_mu of the coarsest run against the finest.
+    ! Halving the step should cut all three differences by about three
+    ! (first-order time error, measured against Dt/4, not against zero).
+
+    character(len=*), intent(in):: NameTest
+    integer, intent(in):: nStep
+    real, intent(in):: Result_VI(nResult,3), Off_V(nResult), &
+         History_VII(2,0:nSample,3)
+    real:: Ref_I(5), Time_I(0:nSample), Plot_VI(6,0:nSample)
+    integer:: i
+    logical:: IsPass
+    character(len=12):: NameStep
+    !--------------------------------------------------------------------------
+    if(IsFull)then
+       Ref_I = [0.66400007, 0.60155473, 0.01153401, 0.00946173, 0.00690995]
+    else
+       Ref_I = [0.85885485, 0.63032501, 0.01655873, 0.01097994, 0.00330292]
+    end if
+    write(*,'(a)') '    dt[s]       N/N0         A1       L1       L1_s'// &
+         '     L1_mu     min f'
+    do i = 1, 3
+       Plot_VI(2*i-1:2*i,:) = History_VII(:,:,i)
+       write(*,'(f9.3,2f11.7,3f10.6,es11.2)') 4.5/2**(i-1), &
+            1 + Result_VI(1,i), Result_VI(6,i), Result_VI(3:5,i), &
+            Result_VI(14,i)
+    end do
+    write(*,'(a,2f11.7)') '      off', 1 + Off_V(1), Off_V(6)
+    write(*,'(a)') ' L1, L1_s and L1_mu relative to the 1.125 s run'
+    write(NameStep,'(i0)') nStep
+    Time_I = [(tFinal*i/nSample, i=0,nSample)]
+    call save_plot_file(NameFile=NameTest//'_'//trim(NameStep)// &
+         '_hist.out', TypeFileIn='ascii', TimeIn=tFinal, nStepIn=nStep, &
+         StringHeaderIn=NameTest//': t in h, N/N0 and A1 at 4.5,'// &
+         ' 2.25 and 1.125 s steps', &
+         NameVarIn='t N A1 NHalf A1Half NRef A1Ref', Coord1In_I=Time_I, &
+         VarIn_VI=Plot_VI)
+    IsPass = all(Result_VI(14,:) >= 0.0) .and. Off_V(14) >= 0.0 .and. &
+         abs(Off_V(1) - Off_V(2)) <= TolNumber .and. &
+         all(History_VII(1,1:,:) <= History_VII(1,0:nSample-1,:) &
+         + TolNumberScat) .and. &
+         Result_VI(6,1) < Off_V(6) .and. &
+         abs(1 + Result_VI(1,3) - Ref_I(1)) < 1e-4 .and. &
+         abs(Result_VI(6,3) - Ref_I(2)) < 1e-4 .and. &
+         all(abs(Result_VI(3:5,1)/Ref_I(3:5) - 1) < TolL1) .and. &
+         all(abs(3*Result_VI(3:5,2) - Result_VI(3:5,1)) &
+         < 0.1*Result_VI(3:5,1))
+    write(*,'(a,es8.1)') ' check: nonnegative f, no gain in N,'// &
+         ' lower A1 than off, |off N/N0 - exact| <=', TolNumber
+    write(*,'(a)') ' |fine N/N0, A1 errors| < 1e-4; coarse norms'// &
+         ' within 2%, 3*half-step norms within 10% of coarse'
+    if(IsPass)then
+       write(*,'(a)') NameTest//': PASS'
+    else
+       write(*,'(a)') NameTest//': FAIL'
+    end if
+
+  end subroutine check_stream_scatter
   !============================================================================
   subroutine set_size(IsFullIn)
 
@@ -4979,7 +5254,7 @@ contains
     ! mu-face increment of the nodes (H(i-1,j) - H(i,j) in implicit2, here
     ! (1 - (mu_j+1/2)**2)*v/2 times the increment of 1/B across the cell)
     ! is >= 0, as B falls outward everywhere on the line (0 in the uniform
-    ! tube), and because no Diffusion_FY is passed. With scattering, or on
+    ! tube), and because no Diffusion_FY is passed. With Diffusion_FY or on
     ! a field line where B grows outward anywhere, call implicit2 without
     ! IsTetradiagNoUu (implicit2 only tests whether it is present, so
     ! .false. would not switch it off).
@@ -5404,7 +5679,7 @@ contains
 
   end subroutine get_results
   !============================================================================
-  subroutine save_files(NameFile, nStep)
+  subroutine save_files(NameFile, nStep, IsRefIn)
 
     ! The files of a run with nStep steps, NameFile = <NameTest>_<nStep>:
     !   NameFile.out     s, dN/(N0*ds) (f and exact f), and f and exact f
@@ -5417,23 +5692,35 @@ contains
     character(len=*), intent(in):: NameFile
     integer, intent(in):: nStep
 
+    ! With IsRefIn the second profile is the fine run, not exact f.
+    logical, optional, intent(in):: IsRefIn
+    character(len=12):: NameRef
+    character(len=7):: Label
     ! Plot data in s and in mu
     real:: PlotS_VI(4,nS), PlotMu_VI(2,nMu)
     !--------------------------------------------------------------------------
+    NameRef = 'exact f'; Label = 'Exact'
+    if(present(IsRefIn))then
+       if(IsRefIn)then
+          NameRef = '1.125 s run'; Label = 'Ref'
+       end if
+    end if
     PlotS_VI(1:2,:) = DistS_VI/DeltaS
     PlotS_VI(3:4,:) = Band_VI
     PlotMu_VI = DistMu_VI/DeltaMu
     call save_plot_file(NameFile=NameFile//'.out', TypeFileIn='ascii', &
          TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
-         ': dN/(N0*ds) (f, exact f), f of 10 MeV in the last mu cell'// &
-         ' (f, exact f); s in au, t in h', &
-         NameVarIn='s G GExact fBand fBandExact EBand', &
+         ': dN/(N0*ds) (f, '//trim(NameRef)//'), f of 10 MeV in the'// &
+         ' last mu cell (f, '//trim(NameRef)//'); s in au, t in h', &
+         NameVarIn='s G G'//trim(Label)//' fBand fBand'//trim(Label)// &
+         ' EBand', &
          ParamIn_I=[Energy_I(iBand)], Coord1In_I=SCell_I, &
          VarIn_VI=PlotS_VI)
     call save_plot_file(NameFile=NameFile//'_mu.out', TypeFileIn='ascii', &
          TimeIn=tFinal, nStepIn=nStep, StringHeaderIn=NameFile// &
-         ': dN/(N0*dmu) (f, exact f); t in h', &
-         NameVarIn='mu G GExact', Coord1In_I=MuCell_I, VarIn_VI=PlotMu_VI)
+         ': dN/(N0*dmu) (f, '//trim(NameRef)//'); t in h', &
+         NameVarIn='mu G G'//trim(Label), Coord1In_I=MuCell_I, &
+         VarIn_VI=PlotMu_VI)
 
   end subroutine save_files
   !============================================================================
@@ -6497,14 +6784,15 @@ program test_transport
        test_FocusedIsoCompression
   use ModTestTransport, ONLY: test_FocusedStreamingStep, &
        test_FocusedStreamingMu96, test_FocusedFocusingStep, &
-       test_FocusedFocusingMu96, test_FocusedScatterStep
+       test_FocusedFocusingMu96, test_FocusedScatterStep, &
+       test_FocusedStreamScatter
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
 
   implicit none
 
-  character(len=20):: NameTest = ''
+  character(len=40):: NameTest = ''
   !----------------------------------------------------------------------------
   ! MPI on 1 or more processors, as in SP_stand_alone
   call MPI_init(iError)
@@ -6592,6 +6880,10 @@ program test_transport
      ! processors)
      call test_FocusedFocusingStep(IsFullIn=.true.)
      call test_FocusedFocusingMu96(IsFullIn=.true.)
+  case('focused_stream_scatter')
+     call test_FocusedStreamScatter
+  case('focused_stream_scatter_full')
+     call test_FocusedStreamScatter(IsFullIn=.true.)
   case('focused_scatter')
      ! The scattering test of ModTestTransport in the fast size (not in
      ! the run without a test name: it needs nPitchAngle > 1, see the
@@ -6609,7 +6901,8 @@ program test_transport
           'focused_isocomp, focused_stream, focused_stream_step, '// &
           'focused_stream_mu96, focused_stream_full, focused_focus, '// &
           'focused_focus_step, focused_focus_mu96, focused_focus_full, '// &
-          'focused_scatter or focused_scatter_full')
+          'focused_scatter, focused_scatter_full, '// &
+          'focused_stream_scatter or focused_stream_scatter_full')
   end select
 
   call MPI_finalize(iError)
