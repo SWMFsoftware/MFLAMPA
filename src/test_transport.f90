@@ -33,7 +33,8 @@
 !   ModTestTransport  focused transport of a proton pulse along a field
 !                   line, term by term (implicit2 of ModPoissonBracket
 !                   for streaming and focusing, scatter_distribution of
-!                   SP_ModDiffusion for scattering):
+!                   SP_ModDiffusion for scattering, explicit of
+!                   ModPoissonBracket for wind advection and cooling):
 !                   test_FocusedStreamingStep (streaming in a uniform
 !                   tube, three time steps)
 !                   test_FocusedStreamingMu96 (the same, twice the cells
@@ -45,7 +46,8 @@
 !                   test_FocusedScatterStep (pitch-angle scattering
 !                   alone on the Parker spiral, three time steps)
 !                   test_FocusedStreamScatter (streaming and scattering
-!                   in a uniform tube, then scattering off)
+!                   with or without focusing, then scattering off)
+!                   test_FocusedCooling (wind advection and cooling)
 ! Each test is one subroutine that contains its own helper routines (the
 ! tests of ModTestDrift also share four routines of the module, and those
 ! of ModTestTransport share most of theirs).
@@ -58,7 +60,7 @@
 ! of ModTestAcceleration, or focused_betatron, focused_fermi and
 ! focused_isocomp for one of them. The tests of ModTestTransport run in
 ! a fast size (10 to 60 s on 1 processor) or in the full size (minutes
-! on 4 processors, scattering less than one): focused_stream and
+! on 4 processors for the longest tests): focused_stream and
 ! focused_stream_full for the two streaming tests (focused_stream_step
 ! and focused_stream_mu96 for one of them, fast), focused_focus and
 ! focused_focus_full for the two focusing tests (focused_focus_step and
@@ -69,12 +71,15 @@
 ! for all three. For the last two, an optional second argument sets
 ! lambda0 in au (0.5 by default, also 1.5 or 5.0), e.g.
 !   ./test_transport.exe focused_stream_focus_scatter 1.5
+! Use focused_cool or focused_cool_full for the wind alone. Both run for
+! 12 h; the fast test uses the shorter field line, with the same spacing.
+! Wind runs need at least three cells along the field line per processor.
 ! All scattering tests call the M-FLAMPA routine: the cells in p
 ! and mu are set at compile time. Use nMomentum = 80 and nPitchAngle = 48
 ! (for scattering alone any even nPitchAngle >= 4 also works):
 !   ./Config.pl -g=20000,80,48
 ! With the default sizes (nMomentum = 100, nPitchAngle = 1) each stops
-! and says so. The streaming and focusing tests give the same results in
+! and says so. The tests without scattering (including cooling) work in
 ! both builds; for the other tests configure back with
 !   ./Config.pl -g=20000,100,1
 ! The program runs on 1 or more MPI processors, e.g.
@@ -3971,8 +3976,8 @@ module ModTestTransport
   ! field line for a proton pulse, with exact or refined solutions:
   ! implicit2 of ModPoissonBracket for streaming and focusing, and
   ! scatter_distribution of SP_ModDiffusion (unchanged) for pitch-angle
-  ! scattering. The series covers the focused transport equation term by
-  ! term:
+  ! scattering. For advection and cooling use explicit of ModPoissonBracket.
+  ! The series covers the focused transport equation term by term:
   ! 1. streaming in a uniform tube: test_FocusedStreamingStep, three time
   !    steps (convergence in Dt), and test_FocusedStreamingMu96, twice the
   !    cells in mu (convergence in mu);
@@ -3988,7 +3993,7 @@ module ModTestTransport
   !    three time steps, then scattering off at the coarsest step;
   ! 5. streaming, focusing and scattering: the same test on the Parker
   !    spiral, with the scattering strength set by lambda0.
-  ! Cooling in the solar wind is planned for a later test.
+  ! 6. wind advection and adiabatic cooling: test_FocusedCooling.
   ! Each test runs in a fast default size or, with IsFullIn = .true., in
   ! the full size. The tests share the size, the grids, the initial f, the
   ! runs (run_test, run_pulse), the sums, diagnostics and norms and the
@@ -4007,8 +4012,9 @@ module ModTestTransport
   ! tests do not change), and the exact solution (set_exact_focusing).
   ! Scattering takes the routine and the coefficient of M-FLAMPA
   ! (set_scatter_line) and an exact solution from the eigenmodes in mu
-  ! (set_scatter_modes). A later term adds its own Hamiltonian function or
-  ! coefficient and a test subroutine.
+  ! (set_scatter_modes). Cooling uses the same spiral grid and pulse,
+  ! but its own coupled step in (p,mu,s) and plasma-element reference
+  ! (test_FocusedCooling).
   !
   ! Physics. The focused transport equation for the gyrotropic distribution
   ! f(s,p,mu,t) of particles with momentum p, speed v and pitch-angle
@@ -4020,7 +4026,7 @@ module ModTestTransport
   ! with the focusing length L, 1/L = -dlnB/ds. The plasma terms are the
   ! advection with the solar wind and the adiabatic changes of p and mu
   ! (cooling, betatron and Fermi terms, see ModTestAcceleration). The tests
-  ! here have no plasma terms (the plasma is at rest, u = 0). The tests of
+  ! 1-5 have no plasma terms (the plasma is at rest, u = 0). The tests of
   ! streaming and focusing have no scattering (D_mumu = 0): each particle
   ! keeps p and v and moves along a characteristic,
   !
@@ -4185,7 +4191,7 @@ module ModTestTransport
   ! them f0 is below 1e-54 of its maximum (f = cFloor), so both sizes
   ! give the same results to all printed digits.
   !
-  ! The momentum cells with S > 0 are split among the processors. The sums
+  ! For tests 1 and 2 the processors split the cells with S > 0. The sums
   ! of each momentum cell are reduced and added in a fixed order, so the
   ! results do not depend on nProc (for the exact solution of focusing,
   ! see set_exact_focusing). The scattering test splits the cells in s
@@ -4194,7 +4200,9 @@ module ModTestTransport
   ! each cell in s are added in a fixed order. Processor 0 prints a few
   ! lines of diagnostics during each run (show_progress), then the results
   ! (print_tables, check_runs), and writes the files of each run
-  ! (save_files); for scattering, see run_scatter.
+  ! (save_files); for scattering, see run_scatter. Cooling splits s too,
+  ! exchanging overlap and ghost planes for each step. The wind carries
+  ! particles into cells with S = 0, so all momentum cells are advanced.
 
   use ModPoissonBracket, ONLY: implicit2, UseKoren
   use ModPlotFile, ONLY: save_plot_file
@@ -4212,6 +4220,7 @@ module ModTestTransport
   public:: test_FocusedFocusingStep  ! focusing: two time steps, on/off
   public:: test_FocusedFocusingMu96  ! focusing: twice the cells in mu
   public:: test_FocusedStreamScatter
+  public:: test_FocusedCooling      ! solar wind only
   public:: test_FocusedScatterStep   ! scattering alone: three time steps
 
   ! Proton rest energy (MeV), speed of light (au/h) and p10 in units of
@@ -4389,6 +4398,386 @@ module ModTestTransport
        NumberS0_I(:), SeriesScat_VI(:,:), DistMuScat_VI(:,:)
 
 contains
+  !============================================================================
+  subroutine test_FocusedCooling(IsFullIn)
+
+    ! Test 6: the wind alone in a steady Parker spiral. The plasma moves
+    ! along the field line in the rotating frame, dr/dt = u, so that
+    !   ds/dt = u*sec(psi),   sec(psi) = sqrt(1 + (r/rc)**2).
+    ! Stretching of a plasma element changes both p and mu. With C =
+    ! cos(psi)**2 and no inertial force (terms of order u/v smaller),
+    !   d ln p/dt = -u/r*((1 - mu**2)*(1 + C)/2 + mu**2*(1 - C)),
+    !   d mu/dt   =  u/r*mu*(1 - mu**2)*(3*C - 1)/2.
+    ! Near the Sun the perpendicular momentum cools most. The wind term
+    ! in d mu/dt is NOT magnetic focusing by streaming: there is no mu*v,
+    ! v/L or scattering here. Only the explicit stage acts.
+    !
+    ! In (q = p**3/3, mu, s) the cell volume is Dq*Dmu*D(r**3/3).
+    ! H13 = -u*q*r**2*Dmu gives advection and d ln p/dt = -2*u/(3*r).
+    ! H12 = -u*q*mu*(1 - mu**2)*D(shear)/2 adds the mu dependence and
+    ! changes mu. Here D is a face difference, d(shear)/dr = r*(3*C - 1).
+    ! Both brackets enter one conservative update with the Koren limiter.
+    ! Momentum cells are coupled, so split s, not p, among processors.
+    !
+    ! The fast test keeps the release, 45 s step and full 12 h duration,
+    ! truncating just the empty outer part of the line: even at 12 h the
+    ! center is at r = 0.215 au, well inside s = 0.4175 au. The full test
+    ! extends to s = 2.2175 au. Neither needs a particular compiled grid.
+
+    use ModPoissonBracket, ONLY: explicit
+    use ModUtilities, ONLY: CON_stop
+    use, intrinsic:: ieee_arithmetic, ONLY: ieee_is_finite
+
+    logical, optional, intent(in):: IsFullIn
+
+    character(len=*), parameter:: NameTest = 'test_FocusedCooling'
+    integer, parameter:: nStep = 960
+    real, parameter:: Wind = 400*3600/149597870.7, Dt = 45.0/3600
+    real, allocatable:: F_G(:,:,:), Source_C(:,:,:), Vol_G(:,:,:), &
+         H12_N(:,:,:), H13_N(:,:,:)
+    real:: DtUsed, Number0, Energy0, Time, MinF, MinAll, &
+         PlotP_VI(6,nP), History_VI(9,0:2), Time_I(0:2)
+    integer:: nLocal, iOffset, kFirst, kLast, iLeft, iRight, iStep, iFrame
+    logical:: UseKorenSave
+    character(len=40):: NameFile
+    !--------------------------------------------------------------------------
+    if(command_argument_count() > 1) &
+         call CON_stop(NameTest//': no second argument for wind alone')
+    call set_size(IsFullIn)
+    tFinal = nStep*Dt
+    UseFocusing = .true. ! select spiral geometry only; no implicit step
+    call set_momentum_grid
+    call set_grid_mu_s(48)
+    NameFile = NameTest
+    if(IsFull) NameFile = NameTest//'_full'
+    ! At internal boundaries include one extra donor cell in the solve
+    ! on either side. Advance and count only kFirst:kLast (owned cells).
+    if(3*nProc > nS) call CON_stop(NameTest//': need three s cells per rank')
+    kFirst = merge(2, 1, iProc > 0)
+    iOffset = iProc*nS/nProc - (kFirst - 1)
+    kLast = (iProc + 1)*nS/nProc - iOffset
+    nLocal = kLast + merge(1, 0, iProc < nProc - 1)
+    iLeft = merge(iProc - 1, MPI_PROC_NULL, iProc > 0)
+    iRight = merge(iProc + 1, MPI_PROC_NULL, iProc < nProc - 1)
+    allocate(F_G(-1:nP+2,-1:nMu+2,-1:nLocal+2), Source_C(nP,nMu,nLocal), &
+         Vol_G(0:nP+1,0:nMu+1,0:nLocal+1), &
+         H12_N(-1:nP+1,-1:nMu+1,0:nLocal+1), &
+         H13_N(-1:nP+1,0:nMu+1,-1:nLocal+1))
+    call set_wind
+    if(iProc == 0)then
+       write(*,'(a)') NameTest//': solar wind only (400 km/s), '// &
+            'advection and adiabatic cooling'
+       write(*,'(a,3i5,a,i4,a)') ' nP, nMu, nS =', nP, nMu, nS, &
+            '    steps:', nStep, ' x 45 s'
+       write(*,'(a)') '  t[h]   r[au]      N/N0       E/E0    exact E/E0'// &
+            '     L1_p      L1_s      L1_f'
+    end if
+    UseKorenSave = UseKoren; UseKoren = .true.
+    MinF = minval(F_G(1:nP,1:nMu,kFirst:kLast))
+    do iStep = 0, nStep
+       if(iStep > 0)then
+          call set_wind_ghosts
+          DtUsed = Dt
+          call explicit(nP, nMu, nLocal, F_G, Vol_G, Source_C, &
+               Hamiltonian12_N=H12_N, Hamiltonian13_N=H13_N, DtIn=DtUsed)
+          if(DtUsed < Dt) call CON_stop(NameTest//': explicit reduced Dt')
+          associate(Owned => F_G(1:nP,1:nMu,kFirst:kLast))
+            Owned = Owned + Source_C(:,:,kFirst:kLast)
+            if(.not.all(ieee_is_finite(Owned))) &
+                 call CON_stop(NameTest//': nonfinite f')
+            MinF = min(MinF, minval(Owned))
+          end associate
+       end if
+       if(mod(iStep, nStep/2) /= 0) CYCLE
+       iFrame = iStep/(nStep/2)
+       Time = iStep*Dt
+       Time_I(iFrame) = Time
+       call measure_cooling
+    end do
+    UseKoren = UseKorenSave
+    call MPI_allreduce(MinF, MinAll, 1, MPI_REAL, MPI_MIN, iComm, iError)
+    if(iProc == 0) call check_cooling
+
+  contains
+    !==========================================================================
+    subroutine set_wind
+
+      ! One ghost face on either side for the two Hamiltonians. The ratios
+      ! p/p10 span all 80 cells: cooling populates bins below the release.
+
+      real:: Q_I(-1:nP+1), Shear_I(-1:nLocal+1), r, DlnP
+      real:: Initial_G(-1:nS+2,-1:nMu+2)
+      integer:: i, j, k
+      !------------------------------------------------------------------------
+      DlnP = log(PMax/PMin)/nP
+      do i = -1, nP + 1
+         Q_I(i) = exp(3*(LnPFace_I(0) + i*DlnP))/3
+      end do
+      F_G = 0.0
+      do i = 1, nP
+         call set_initial_f(i, Initial_G)
+         F_G(i,1:nMu,1:nLocal) = &
+              transpose(Initial_G(iOffset+1:iOffset+nLocal,1:nMu))
+      end do
+      do k = -1, nLocal + 1
+         r = RFace_I(iOffset+k)
+         Shear_I(k) = 1.5*RSpiral**2*log(1 + (r/RSpiral)**2) - 0.5*r**2
+         do j = 0, nMu + 1
+            H13_N(:,j,k) = -Wind*r**2*Q_I*DeltaMu
+         end do
+      end do
+      do k = 0, nLocal + 1
+         do j = 0, nMu + 1
+            Vol_G(:,j,k) = Volume_G(iOffset+k,j)*(Q_I(0:nP+1) - Q_I(-1:nP))
+         end do
+         do j = -1, nMu + 1
+            H12_N(:,j,k) = -0.5*Wind*(Shear_I(k) - Shear_I(k-1))*Q_I &
+                 *Mu_I(j)*(1 - Mu_I(j)**2)
+         end do
+      end do
+
+    end subroutine set_wind
+    !==========================================================================
+    subroutine set_wind_ghosts
+
+      ! The boundary correction of explicit differs from its interior
+      ! multidimensional limiter. Recompute the shared flux with an
+      ! interior donor on BOTH ranks, not with the physical inflow rule:
+      ! exchange that cell plus its two ghost planes. Only a true end of
+      ! the line has zero inflow. The p ghosts remain zero; the flux at
+      ! mu = +/-1 vanishes because H12 is zero there.
+
+      real:: Recv_III(nP+4,nMu+4,3)
+      integer:: nSend
+      !------------------------------------------------------------------------
+      if(nProc > 1)then
+         nSend = size(Recv_III)
+         call MPI_sendrecv(F_G(:,:,kLast-2:kLast), nSend, MPI_REAL, &
+              iRight, 1, Recv_III, nSend, MPI_REAL, iLeft, 1, &
+              iComm, MPI_STATUS_IGNORE, iError)
+         if(iProc > 0) F_G(:,:,-1:1) = Recv_III
+         call MPI_sendrecv(F_G(:,:,kFirst:kFirst+2), nSend, MPI_REAL, &
+              iLeft, 2, Recv_III, nSend, MPI_REAL, iRight, 2, &
+              iComm, MPI_STATUS_IGNORE, iError)
+         if(iProc < nProc - 1) F_G(:,:,nLocal:nLocal+2) = Recv_III
+      end if
+      F_G(:,0,:) = F_G(:,1,:); F_G(:,-1,:) = F_G(:,2,:)
+      F_G(:,nMu+1,:) = F_G(:,nMu,:); F_G(:,nMu+2,:) = F_G(:,nMu-1,:)
+
+    end subroutine set_wind_ghosts
+    !==========================================================================
+    subroutine measure_cooling
+
+      ! Integrate over mu first. One processor contributes to each s cell,
+      ! so the final sums are always taken in the same order. The three L1
+      ! errors are relative to the number still on the reference grid.
+
+      real:: Exact_C(nP,nMu), Mass_I(nP), Ref_I(nP), &
+           Sum_VI(2*nP+3,nS), P_I(nP), PRef_I(nP), Number, RefNumber, &
+           Energy, RatioRef, A1, A1Ref, L1p, L1s, L1f, r
+      integer:: j, k, iS, iRow
+      !------------------------------------------------------------------------
+      Sum_VI = 0.0
+      do k = kFirst, kLast
+         iS = iOffset + k
+         if(iStep == 0)then
+            Exact_C = F_G(1:nP,1:nMu,k)
+         else
+            call exact_cooling(iS, Exact_C)
+         end if
+         do j = 1, nMu
+            Mass_I = F_G(1:nP,j,k)*Vol_G(1:nP,j,k)
+            Ref_I = Exact_C(:,j)*Vol_G(1:nP,j,k)
+            Sum_VI(1:nP,iS) = Sum_VI(1:nP,iS) + Mass_I
+            Sum_VI(nP+1:2*nP,iS) = Sum_VI(nP+1:2*nP,iS) + Ref_I
+            Sum_VI(2*nP+1:,iS) = Sum_VI(2*nP+1:,iS) + &
+                 [sum(abs(Mass_I - Ref_I)), MuCell_I(j)*sum(Mass_I), &
+                 MuCell_I(j)*sum(Ref_I)]
+         end do
+      end do
+      call MPI_allreduce(MPI_IN_PLACE, Sum_VI, size(Sum_VI), MPI_REAL, &
+           MPI_SUM, iComm, iError)
+      if(iProc /= 0) RETURN
+      P_I = sum(Sum_VI(1:nP,:), dim=2)
+      PRef_I = sum(Sum_VI(nP+1:2*nP,:), dim=2)
+      Number = sum(P_I); RefNumber = sum(PRef_I)
+      if(min(Number,RefNumber) <= 0.0) call CON_stop(NameTest//': empty pulse')
+      Energy = dot_product(P_I,Energy_I)/Number
+      if(iStep == 0)then
+         Number0 = Number; Energy0 = Energy
+      end if
+      call exact_energy(RatioRef)
+      r = radius(sRelease) + Wind*Time
+      A1 = 3*sum(Sum_VI(2*nP+2,:))/Number
+      A1Ref = 3*sum(Sum_VI(2*nP+3,:))/RefNumber
+      L1p = sum(abs(P_I - PRef_I))/RefNumber
+      L1s = sum(abs(sum(Sum_VI(1:nP,:) - Sum_VI(nP+1:2*nP,:), dim=1))) &
+           /RefNumber
+      L1f = sum(Sum_VI(2*nP+1,:))/RefNumber
+      iRow = 2*iFrame + 1
+      PlotP_VI(iRow,:) = P_I/Number0
+      PlotP_VI(iRow+1,:) = PRef_I/Number0
+      History_VI(:,iFrame) = [r, Number/Number0, Energy/Energy0, &
+           RatioRef, L1p, L1s, L1f, A1, A1Ref]
+      write(*,'(f6.1,f8.4,3f11.7,3f10.6)') Time, History_VI(1:7,iFrame)
+
+    end subroutine measure_cooling
+    !==========================================================================
+    subroutine exact_cooling(iS, Exact_C)
+
+      ! Independent solution: trace each quadrature point BACK to the
+      ! release. A plasma element expands in length by aPar = sec/sec0
+      ! and in width by aPerp = (r/r0)/sqrt(aPar). Both aPar*p_parallel
+      ! and aPerp*p_perp are constant. Thus p0 = p*Scale, mu0 = aPar*mu/
+      ! Scale and f = f0(s(r0),p0,mu0); no Jacobian multiplies f. Average
+      ! with the cell measure p**3*dlnp*dmu*ds/B, six nodes per dimension.
+      ! No inflow at the Sun. Ignore Gaussian tails below exp(-80) and
+      ! spectral tails below 1e-200 before multiplying the two, to avoid
+      ! underflow near the smooth cutoff. This applies only to quadrature.
+
+      integer, intent(in):: iS
+      real, intent(out):: Exact_C(nP,nMu)
+
+      integer, parameter:: n = 6
+      real:: X_I(n), W_I(n), P_II(n,nP), Wp_II(n,nP), DlnP, &
+           r, r0, aPar, aPerp2, Scale, Mu, Pulse, Weight, Arg, ShapeP
+      integer:: i, j, l, m, k
+      !------------------------------------------------------------------------
+      Exact_C = 0.0
+      if(RFace_I(iS) - Wind*Time <= RFace_I(0)) RETURN
+      if(RFace_I(iS-1) - Wind*Time > sRelease + 13*Sigma) RETURN
+      call gauss_legendre(n, X_I, W_I)
+      DlnP = log(PMax/PMin)/nP
+      do i = 1, nP
+         P_II(:,i) = exp(LnPFace_I(i-1) + 0.5*DlnP*(1 + X_I))
+         Wp_II(:,i) = 0.5*DlnP*W_I*P_II(:,i)**3/DeltaQ_I(i)
+      end do
+      do k = 1, n
+         r = radius(SCell_I(iS) + 0.5*DeltaS*X_I(k))
+         r0 = r - Wind*Time
+         if(r0 <= RFace_I(0)) CYCLE
+         Arg = 0.5*((arc(r0) - sRelease)/Sigma)**2
+         if(Arg > 80.0) CYCLE
+         Pulse = 0.5*W_I(k)*tube(r)/RelVolume_I(iS)*exp(-Arg)
+         aPar = secant(r)/secant(r0)
+         aPerp2 = (r/r0)**2/aPar
+         do j = 1, nMu
+            do m = 1, n
+               Mu = MuCell_I(j) + 0.5*DeltaMu*X_I(m)
+               Scale = sqrt((aPar*Mu)**2 + aPerp2*(1 - Mu**2))
+               Weight = 0.5*W_I(m)*Pulse*(1 + Tilt*aPar*Mu/Scale)
+               do i = 1, iPMax
+                  if(P_II(n,i)*Scale <= exp(-WidthLnP)) CYCLE
+                  if(P_II(1,i)*Scale >= exp(WidthLnP)) EXIT
+                  do l = 1, n
+                     ShapeP = spectrum(P_II(l,i)*Scale)
+                     if(ShapeP < 1e-200) CYCLE
+                     Exact_C(i,j) = Exact_C(i,j) + Weight*Wp_II(l,i)*ShapeP
+                  end do
+               end do
+            end do
+         end do
+      end do
+
+    end subroutine exact_cooling
+    !==========================================================================
+    subroutine exact_energy(Ratio)
+
+      ! Follow the entire release FORWARD, including particles that cool
+      ! below PMin. Compare this unbinned energy ratio to the ratio of the
+      ! mean energies on the grid, not to the energy at the spectral peak.
+      ! Gauss nodes per cell: 3 in ln p and s, 4 in mu. Common constants
+      ! in the two energy integrals cancel.
+
+      real, intent(out):: Ratio
+
+      real:: X_I(3), W_I(3), Xm_I(4), Wm_I(4), P_II(3,nP), Wp_II(3,nP), &
+           r0, r, s, Mu, aPar, Scale, WeightS, Weight, Initial, Final, p
+      integer:: i, j, k, l, m, h
+      !------------------------------------------------------------------------
+      Ratio = 1.0
+      if(iStep == 0) RETURN
+      call gauss_legendre(3, X_I, W_I)
+      call gauss_legendre(4, Xm_I, Wm_I)
+      do i = iPMin, iPMax
+         do l = 1, 3
+            p = exp(LnPFace_I(i-1) + 0.5*log(PMax/PMin)/nP*(1 + X_I(l)))
+            P_II(l,i) = p
+            Wp_II(l,i) = W_I(l)*p**3*spectrum(p)
+         end do
+      end do
+      Initial = 0.0; Final = 0.0
+      do k = 1, nS
+         if(SFace_I(k-1) > sRelease + 9*Sigma) EXIT
+         do h = 1, 3
+            s = SCell_I(k) + 0.5*DeltaS*X_I(h)
+            r0 = radius(s); r = r0 + Wind*Time
+            WeightS = W_I(h)*tube(r0)*exp(-0.5*((s - sRelease)/Sigma)**2)
+            aPar = secant(r)/secant(r0)
+            do j = 1, nMu
+               do m = 1, 4
+                  Mu = MuCell_I(j) + 0.5*DeltaMu*Xm_I(m)
+                  Scale = sqrt((Mu/aPar)**2 + (1 - Mu**2)*aPar*(r0/r)**2)
+                  Weight = WeightS*Wm_I(m)*(1 + Tilt*Mu)
+                  do i = iPMin, iPMax
+                     do l = 1, 3
+                        p = P_II(l,i)
+                        Initial = Initial + Weight*Wp_II(l,i)*kinetic(p)
+                        Final = Final + Weight*Wp_II(l,i)*kinetic(p*Scale)
+                     end do
+                  end do
+               end do
+            end do
+         end do
+      end do
+      Ratio = Final/Initial
+
+    end subroutine exact_energy
+    !==========================================================================
+    subroutine check_cooling
+
+      ! At 6 and 12 h the largest errors are about 0.49% in p, 4.2% in s,
+      ! 6% in f, 0.00031 in mean energy ratio and 0.00025 in A1. The small
+      ! loss at the low-p boundary is physical; do not renormalize it away.
+
+      real:: E_I(nP), DlnP
+      integer:: i
+      logical:: IsPass
+      !------------------------------------------------------------------------
+      DlnP = log(PMax/PMin)/nP
+      do i = 1, nP
+         E_I(i) = kinetic(exp(0.5*(LnPFace_I(i-1) + LnPFace_I(i))))
+      end do
+      call save_plot_file(NameFile=trim(NameFile)//'.out', &
+           TypeFileIn='ascii', TimeIn=tFinal, nStepIn=nStep, &
+           StringHeaderIn=NameTest//': E in MeV, dN/(N0*dlnp) at 0, 6, 12 h', &
+           NameVarIn='E G0 G0Exact G6 G6Exact G12 G12Exact DlnP', &
+           ParamIn_I=[DlnP], Coord1In_I=E_I, VarIn_VI=PlotP_VI/DlnP)
+      call save_plot_file(NameFile=trim(NameFile)//'_hist.out', &
+           TypeFileIn='ascii', TimeIn=tFinal, nStepIn=nStep, &
+           StringHeaderIn=NameTest//': t in h, r in au, N/N0, mean E/E0', &
+           NameVarIn='t r N E EExact L1p L1s L1f A1 A1Exact', &
+           Coord1In_I=Time_I, VarIn_VI=History_VI)
+      IsPass = MinAll >= 0.0 .and. all(ieee_is_finite(History_VI)) .and. &
+           all(History_VI(2,:) > 1 - 1e-4) .and. &
+           all(History_VI(2,1:2) <= History_VI(2,0:1) + 1e-12) .and. &
+           all(History_VI(3,1:2) < History_VI(3,0:1)) .and. &
+           all(abs(History_VI(3,:) - History_VI(4,:)) < 5e-4) .and. &
+           all(History_VI(5,:) < 0.006) .and. all(History_VI(6,:) < 0.05) &
+           .and. all(History_VI(7,:) < 0.075) .and. &
+           all(abs(History_VI(8,:) - History_VI(9,:)) < 0.001)
+      write(*,'(a,2f11.7)') ' final A1 and reference = ', History_VI(8:9,2)
+      write(*,'(a,es13.4e3,a,es12.4)') ' min f = ', MinAll, &
+           '    final 1 - N/N0 = ', 1 - History_VI(2,2)
+      if(IsPass)then
+         write(*,'(a)') NameTest//': PASS'
+      else
+         write(*,'(a)') NameTest//': FAIL'
+      end if
+
+    end subroutine check_cooling
+
+  end subroutine test_FocusedCooling
   !============================================================================
   subroutine test_FocusedStreamingStep(IsFullIn)
 
@@ -6889,7 +7278,7 @@ program test_transport
   use ModTestTransport, ONLY: test_FocusedStreamingStep, &
        test_FocusedStreamingMu96, test_FocusedFocusingStep, &
        test_FocusedFocusingMu96, test_FocusedScatterStep, &
-       test_FocusedStreamScatter
+       test_FocusedStreamScatter, test_FocusedCooling
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -6992,6 +7381,10 @@ program test_transport
      call test_FocusedStreamScatter(UseFocusingIn=.true.)
   case('focused_stream_focus_scatter_full')
      call test_FocusedStreamScatter(IsFullIn=.true., UseFocusingIn=.true.)
+  case('focused_cool')
+     call test_FocusedCooling
+  case('focused_cool_full')
+     call test_FocusedCooling(IsFullIn=.true.)
   case('focused_scatter')
      ! The scattering test of ModTestTransport in the fast size (not in
      ! the run without a test name: it needs nPitchAngle > 1, see the
@@ -7011,7 +7404,8 @@ program test_transport
           'focused_focus_step, focused_focus_mu96, focused_focus_full, '// &
           'focused_scatter, focused_scatter_full, '// &
           'focused_stream_scatter, focused_stream_scatter_full, '// &
-          'focused_stream_focus_scatter or focused_stream_focus_scatter_full')
+          'focused_stream_focus_scatter, focused_stream_focus_scatter_full, '// &
+          'focused_cool or focused_cool_full')
   end select
 
   call MPI_finalize(iError)
