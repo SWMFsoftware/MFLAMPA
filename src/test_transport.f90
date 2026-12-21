@@ -48,6 +48,7 @@
 !                   test_FocusedStreamScatter (streaming and scattering
 !                   with or without focusing, then scattering off)
 !                   test_FocusedCooling (wind advection and cooling)
+!                   test_FocusedWind (transport and cooling together)
 ! Each test is one subroutine that contains its own helper routines (the
 ! tests of ModTestDrift also share four routines of the module, and those
 ! of ModTestTransport share most of theirs).
@@ -73,13 +74,17 @@
 !   ./test_transport.exe focused_stream_focus_scatter 1.5
 ! Use focused_cool or focused_cool_full for the wind alone. Both run for
 ! 12 h; the fast test uses the shorter field line, with the same spacing.
+! To compare transport with and without cooling, use
+!   ./test_transport.exe focused_stream_focus_scatter_cool 0.5
+! or focused_stream_focus_scatter_cool_full (1 h instead of 6 min).
+! As in the no-wind test, run a separate invocation for each lambda0.
 ! Wind runs need at least three cells along the field line per processor.
 ! All scattering tests call the M-FLAMPA routine: the cells in p
 ! and mu are set at compile time. Use nMomentum = 80 and nPitchAngle = 48
 ! (for scattering alone any even nPitchAngle >= 4 also works):
 !   ./Config.pl -g=20000,80,48
 ! With the default sizes (nMomentum = 100, nPitchAngle = 1) each stops
-! and says so. The tests without scattering (including cooling) work in
+! and says so. Tests without scattering (including wind alone) work in
 ! both builds; for the other tests configure back with
 !   ./Config.pl -g=20000,100,1
 ! The program runs on 1 or more MPI processors, e.g.
@@ -3993,7 +3998,10 @@ module ModTestTransport
   !    three time steps, then scattering off at the coarsest step;
   ! 5. streaming, focusing and scattering: the same test on the Parker
   !    spiral, with the scattering strength set by lambda0.
-  ! 6. wind advection and adiabatic cooling: test_FocusedCooling.
+  ! 6. wind advection and adiabatic cooling: test_FocusedCooling;
+  ! 7. Test 5 plus the wind of Test 6: test_FocusedWind. Compare the
+  !    histories of number, mean energy and global A1, and final pitch
+  !    distributions with the same release but different wind terms.
   ! Each test runs in a fast default size or, with IsFullIn = .true., in
   ! the full size. The tests share the size, the grids, the initial f, the
   ! runs (run_test, run_pulse), the sums, diagnostics and norms and the
@@ -4014,7 +4022,8 @@ module ModTestTransport
   ! (set_scatter_line) and an exact solution from the eigenmodes in mu
   ! (set_scatter_modes). Cooling uses the same spiral grid and pulse,
   ! but its own coupled step in (p,mu,s) and plasma-element reference
-  ! (test_FocusedCooling).
+  ! (test_FocusedCooling). Test 7 applies the wind update before each
+  ! streaming, focusing and scattering step of Test 5.
   !
   ! Physics. The focused transport equation for the gyrotropic distribution
   ! f(s,p,mu,t) of particles with momentum p, speed v and pitch-angle
@@ -4221,6 +4230,7 @@ module ModTestTransport
   public:: test_FocusedFocusingMu96  ! focusing: twice the cells in mu
   public:: test_FocusedStreamScatter
   public:: test_FocusedCooling      ! solar wind only
+  public:: test_FocusedWind         ! transport with and without cooling
   public:: test_FocusedScatterStep   ! scattering alone: three time steps
 
   ! Proton rest energy (MeV), speed of light (au/h) and p10 in units of
@@ -4301,8 +4311,8 @@ module ModTestTransport
   ! q = p**3/3, cell averages (weight p**2*dp) of S, v (au/h) and E (MeV)
   real:: LnPFace_I(0:nP), DeltaQ_I(nP), Spectrum_I(nP), Speed_I(nP), &
        Energy_I(nP)
-  ! The 10 MeV cell, the first and last cells with S > 0, and the first
-  ! and last of them advanced by this processor
+  ! The 10 MeV cell, the active range (all p in Test 7), and the first
+  ! and last momentum cells advanced by this processor
   integer:: iBand = 0, iPMin = 0, iPMax = 0, iFirst = 0, iLast = 0
   ! Field line: .false. for the uniform tube (B = 1, the streaming tests),
   ! .true. for the Parker spiral (focusing)
@@ -4391,13 +4401,369 @@ module ModTestTransport
   ! report, v/lambda_mumu averaged over the cell in p (1/s), for the
   ! cells in s of this processor and in p
   real, allocatable:: RateScat_II(:,:), RateReport_II(:,:)
+  real, parameter:: Lambda0_I(3) = [Lambda0Scat, 1.5, 5.0]
   ! Sums per cell in s (add_scatter_sums), the number per cell in s at
   ! t = 0, the series of the samples and the distribution in mu (dN/N0
   ! per cell, f and exact f) at the sample iSampleMu
   real, allocatable:: SumScat_VI(:,:), SumScatMu_VII(:,:,:), &
        NumberS0_I(:), SeriesScat_VI(:,:), DistMuScat_VI(:,:)
 
+  ! Tests 6 and 7: local (p,mu,s) mesh including the overlap for the
+  ! wind step. Only kFirst:kLast belongs to this rank.
+  type WindType
+     real, allocatable:: F_G(:,:,:), Source_C(:,:,:), Vol_G(:,:,:), &
+         H12_N(:,:,:), H13_N(:,:,:)
+     integer:: nLocal, iOffset, kFirst, kLast, iLeft, iRight
+     real, allocatable:: Flow_F(:,:,:)
+  end type WindType
+  real, parameter:: Wind = 400*3600/149597870.7  ! au/h
+  integer, parameter:: NoWind_ = 1, Advect_ = 2, Isotropic_ = 3, Expand_ = 4
+
 contains
+  !============================================================================
+  subroutine set_wind(W, Mode)
+
+    use ModUtilities, ONLY: CON_stop
+
+    type(WindType), intent(out):: W
+    integer, intent(in):: Mode
+
+    ! One ghost face on either side for the two Hamiltonians. The ratios
+    ! p/p10 span all 80 cells: cooling populates bins below the release.
+
+    real:: Q_I(-1:nP+1), Shear_I(-1:nS+1), r, DlnP
+    real:: Initial_G(-1:nS+2,-1:nMu+2)
+    integer:: i, j, k
+    !------------------------------------------------------------------------
+    ! At internal boundaries include one extra donor cell in the solve
+    ! on either side. Advance and count only W%kFirst:W%kLast (owned cells).
+    if(3*nProc > nS) call CON_stop('set_wind: need three s cells per rank')
+    W%kFirst = merge(2, 1, iProc > 0)
+    W%iOffset = iProc*nS/nProc - (W%kFirst - 1)
+    W%kLast = (iProc + 1)*nS/nProc - W%iOffset
+    W%nLocal = W%kLast + merge(1, 0, iProc < nProc - 1)
+    W%iLeft = merge(iProc - 1, MPI_PROC_NULL, iProc > 0)
+    W%iRight = merge(iProc + 1, MPI_PROC_NULL, iProc < nProc - 1)
+    allocate(W%F_G(-1:nP+2,-1:nMu+2,-1:W%nLocal+2), W%Source_C(nP,nMu,W%nLocal), &
+         W%Vol_G(0:nP+1,0:nMu+1,0:W%nLocal+1), &
+         W%H12_N(-1:nP+1,-1:nMu+1,0:W%nLocal+1), &
+         W%H13_N(-1:nP+1,0:nMu+1,-1:W%nLocal+1))
+    DlnP = log(PMax/PMin)/nP
+    do i = -1, nP + 1
+       Q_I(i) = exp(3*(LnPFace_I(0) + i*DlnP))/3
+    end do
+    W%F_G = 0.0
+    do i = 1, nP
+       call set_initial_f(i, Initial_G)
+       W%F_G(i,1:nMu,1:W%nLocal) = &
+            transpose(Initial_G(W%iOffset+1:W%iOffset+W%nLocal,1:nMu))
+    end do
+    do k = -1, W%nLocal + 1
+       r = RFace_I(W%iOffset+k)
+       Shear_I(k) = 1.5*RSpiral**2*log(1 + (r/RSpiral)**2) - 0.5*r**2
+       do j = 0, nMu + 1
+          W%H13_N(:,j,k) = -Wind*r**2*Q_I*DeltaMu
+       end do
+    end do
+    do k = 0, W%nLocal + 1
+       do j = 0, nMu + 1
+          W%Vol_G(:,j,k) = Volume_G(W%iOffset+k,j)*(Q_I(0:nP+1) - Q_I(-1:nP))
+       end do
+       do j = -1, nMu + 1
+          W%H12_N(:,j,k) = -0.5*Wind*(Shear_I(k) - Shear_I(k-1))*Q_I &
+               *Mu_I(j)*(1 - Mu_I(j)**2)
+       end do
+    end do
+
+    if(Mode == Advect_)then
+       allocate(W%Flow_F(0:nP+1,0:nMu+1,-1:W%nLocal+1))
+       W%Flow_F = W%H13_N(-1:nP,:,:) - W%H13_N(0:nP+1,:,:)
+    end if
+
+  end subroutine set_wind
+  !============================================================================
+  subroutine advance_wind(W, Dt, Mode)
+
+    use ModPoissonBracket, ONLY: explicit
+    use ModUtilities, ONLY: CON_stop
+    type(WindType), intent(inout):: W
+    real, intent(in):: Dt
+    integer, intent(in):: Mode
+    real:: DtUsed
+    integer:: k
+
+    ! The boundary correction of explicit differs from its interior
+    ! multidimensional limiter. Recompute the shared flux with an
+    ! interior donor on BOTH ranks, not with the physical inflow rule:
+    ! exchange that cell plus its two ghost planes. Only a true end of
+    ! the line has zero inflow. The p ghosts remain zero; the flux at
+    ! mu = +/-1 vanishes because H12 is zero there.
+
+    real:: Recv_III(nP+4,nMu+4,3)
+    integer:: nSend
+    !------------------------------------------------------------------------
+    if(nProc > 1)then
+       nSend = size(Recv_III)
+       call MPI_sendrecv(W%F_G(:,:,W%kLast-2:W%kLast), nSend, MPI_REAL, &
+            W%iRight, 1, Recv_III, nSend, MPI_REAL, W%iLeft, 1, &
+            iComm, MPI_STATUS_IGNORE, iError)
+       if(iProc > 0) W%F_G(:,:,-1:1) = Recv_III
+       call MPI_sendrecv(W%F_G(:,:,W%kFirst:W%kFirst+2), nSend, MPI_REAL, &
+            W%iLeft, 2, Recv_III, nSend, MPI_REAL, W%iRight, 2, &
+            iComm, MPI_STATUS_IGNORE, iError)
+       if(iProc < nProc - 1) W%F_G(:,:,W%nLocal:W%nLocal+2) = Recv_III
+    end if
+    W%F_G(:,0,:) = W%F_G(:,1,:); W%F_G(:,-1,:) = W%F_G(:,2,:)
+    W%F_G(:,nMu+1,:) = W%F_G(:,nMu,:); W%F_G(:,nMu+2,:) = W%F_G(:,nMu-1,:)
+
+    DtUsed = Dt
+    select case(Mode)
+    case(Advect_)
+       ! Diagnostic control: carry particles at fixed (p,mu), conserving
+       ! their number, NOT f. Keep the same outward flux u*r**2*Dq*Dmu
+       ! as H13. Without the compensating momentum flux the phase flow
+       ! has nonzero divergence. explicit returns the advective update
+       ! (differences of f) plus conservative limited face corrections;
+       ! supply the missing dilution -f*div(u)*Dt in each cell.
+       call explicit(nP, nMu, W%nLocal, W%F_G, W%Vol_G, W%Source_C, &
+            dHamiltonian03_FZ=W%Flow_F, DtIn=DtUsed)
+       do k = W%kFirst, W%kLast
+          W%Source_C(:,:,k) = W%Source_C(:,:,k) - Dt*W%F_G(1:nP,1:nMu,k)* &
+               (W%Flow_F(1:nP,1:nMu,k) - W%Flow_F(1:nP,1:nMu,k-1)) &
+               /W%Vol_G(1:nP,1:nMu,k)
+       end do
+    case(Isotropic_)
+       ! Advection and d ln p/dt = -div(u)/3, without pitch-angle drift.
+       call explicit(nP, nMu, W%nLocal, W%F_G, W%Vol_G, W%Source_C, &
+            Hamiltonian13_N=W%H13_N, DtIn=DtUsed)
+    case(Expand_)
+       call explicit(nP, nMu, W%nLocal, W%F_G, W%Vol_G, W%Source_C, &
+            Hamiltonian12_N=W%H12_N, Hamiltonian13_N=W%H13_N, DtIn=DtUsed)
+    case default
+       call CON_stop('advance_wind: unknown wind mode')
+    end select
+    if(DtUsed < Dt) call CON_stop('advance_wind: explicit reduced Dt')
+    associate(Owned => W%F_G(1:nP,1:nMu,W%kFirst:W%kLast))
+      Owned = Owned + W%Source_C(:,:,W%kFirst:W%kLast)
+    end associate
+
+  end subroutine advance_wind
+  !============================================================================
+  subroutine test_FocusedWind(IsFullIn)
+
+    ! Test 7: does cooling change the balance of focusing and scattering?
+    ! Keep the spiral, the release and lambda0 fixed. Run Test 5 at its
+    ! 0.9 s step with no wind, then add in turn conservative advection,
+    ! isotropic cooling (H13), and the shear term (H13 + H12). The two
+    ! intermediate runs are diagnostics, not alternative solar winds.
+    ! Use all particles still on the grid, not a fixed energy channel.
+    ! The ends of the line remain open. Anisotropy is 3*<mu> in the
+    ! plasma frame. A1(wind) - A1(advect) measures the adiabatic
+    ! effect at fixed advection; A1(wind) - A1(no wind) also includes
+    ! the change in spatial transport by the wind.
+
+    use SP_ModSize, ONLY: nMomentum, nPitchAngle
+    use SP_ModDistribution, ONLY: Distribution_CB
+    use ModUtilities, ONLY: CON_stop
+    use, intrinsic:: ieee_arithmetic, ONLY: ieee_is_finite
+
+    logical, optional, intent(in):: IsFullIn
+    character(len=:), allocatable:: NameTest, NameFile
+    character(len=12), parameter:: Label_I(4) = [character(len=12):: &
+         'no wind', 'advect', 'isotropic', 'full wind']
+    real, allocatable:: Distr_GI(:,:,:), Hamiltonian_NI(:,:,:), Work_C(:,:,:)
+    real:: Dt, Time_I(0:nSample), Hist_VII(3,4,0:nSample), MinAll, Start
+    real, allocatable:: Angle_VI(:,:)
+    integer:: nStep, iMfp, Mode, i
+    logical:: UseKorenSave, IsPass
+    !--------------------------------------------------------------------------
+    NameTest = 'test_FocusedWind'
+    call get_path(NameTest, iMfp)
+    if(nMomentum /= nP .or. nPitchAngle /= 48) call CON_stop(NameTest// &
+         ': configure with ./Config.pl -g=20000,80,48')
+    call set_size(IsFullIn)
+    if(.not.IsFull) tFinal = 0.1
+    nStep = nint(3600*tFinal/0.9)
+    Dt = tFinal/nStep
+    UseFocusing = .true.
+    UseKorenSave = UseKoren; UseKoren = .true.
+    call set_momentum_grid
+    ! Cooling couples p cells and populates bins outside the release.
+    iPMin = 1; iPMax = nP
+    iFirst = 1 + iProc*nP/nProc; iLast = (iProc + 1)*nP/nProc
+    call set_grid_mu_s(nPitchAngle)
+    if(3*nProc > nS) call CON_stop(NameTest//': need three s cells per rank')
+    iSFirst = 1 + iProc*nS/nProc; iSLast = (iProc + 1)*nS/nProc
+    call set_scatter_line(Lambda0_I(iMfp))
+    allocate(Angle_VI(4,nMu))
+    allocate(Distr_GI(-1:nS+2,-1:nMu+2,nP), Work_C(nP,nMu,nS), &
+         Hamiltonian_NI(-1:nS+1,-1:nMu+1,iFirst:iLast))
+    do i = iFirst, iLast
+       call set_streaming(i, Hamiltonian_NI(:,:,i))
+    end do
+    if(iProc == 0)then
+       write(*,'(a,f3.1,a)') NameTest//': Parker spiral, lambda0 = ', &
+            Lambda0_I(iMfp), ' au; live scattering'
+       write(*,'(a,i0,a,f5.3,a)') ' 400 km/s wind when on; ', nStep, &
+            ' steps of ', 3600*Dt, ' s'
+       write(*,'(a)') ' case              N/N0       E[MeV]          A1'// &
+            '       min f     wall[s]'
+    end if
+    IsPass = .true.
+    do Mode = NoWind_, Expand_
+       Start = MPI_wtime()
+       call run_wind(Mode, Hist_VII(:,Mode,:), MinAll)
+       if(iProc /= 0) CYCLE
+       write(*,'(1x,a12,3f12.7,es13.4e3,f10.2)') Label_I(Mode), &
+            Hist_VII(:,Mode,nSample), MinAll, MPI_wtime() - Start
+       IsPass = IsPass .and. MinAll >= 0.0
+    end do
+    UseKoren = UseKorenSave; UseFocusing = .false.
+    deallocate(RateScat_II, RateReport_II)
+    if(iProc /= 0) RETURN
+    Time_I = [(tFinal*i/nSample, i=0,nSample)]
+    NameFile = NameTest
+    if(IsFull) NameFile = NameTest//'_full'
+    call save_plot_file(NameFile=NameFile//'_hist.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, &
+         StringHeaderIn=NameTest//': t [h], N/N0, mean E [MeV], global A1', &
+         NameVarIn='t N E A1 Nadv Eadv Aadv Niso Eiso Aiso Nwind Ewind Awind', &
+         Coord1In_I=Time_I, VarIn_VI=reshape(Hist_VII,[12,nSample+1]))
+    call save_plot_file(NameFile=NameFile//'_mu.out', TypeFileIn='ascii', &
+         TimeIn=tFinal, nStepIn=nStep, &
+         StringHeaderIn=NameTest//': final dN/(N0*dmu) for each control', &
+         NameVarIn='mu G Gadv Giso Gwind', Coord1In_I=MuCell_I, &
+         VarIn_VI=Angle_VI)
+    call check_wind
+
+  contains
+    !==========================================================================
+    subroutine run_wind(iMode, History_VI, Minimum)
+
+      ! Split each step as wind, streaming with focusing, scattering.
+      ! Wind and scattering own a block of s with all p, streaming a
+      ! block of p with the whole line. Two transposes per step as in
+      ! Test 5; scattering uses seconds, the other terms use hours.
+
+      integer, intent(in):: iMode
+      real, intent(out):: History_VI(3,0:nSample), Minimum
+      type(WindType):: W
+      real, allocatable:: Sum_VII(:,:,:)
+      real:: Mass_I(nP), MinF, Number
+      real:: Angle_II(nMu,nS)
+      integer:: iStep, iSample, iP, j, k, iS
+      !------------------------------------------------------------------------
+      call set_wind(W, iMode)
+      allocate(Sum_VII(3,nS,0:nSample))
+      Sum_VII = 0.0; Distr_GI = 0.0; Distribution_CB = 0.0
+      associate(Owned => W%F_G(1:nP,1:nMu,W%kFirst:W%kLast))
+        MinF = minval(Owned)
+        do iStep = 0, nStep
+           if(iStep > 0)then
+              if(iMode /= NoWind_)then
+                 call advance_wind(W, Dt, iMode)
+                 MinF = min(MinF, minval(Owned))
+              end if
+              Work_C(:,:,iSFirst:iSLast) = Owned
+              call to_streaming(Work_C, Distr_GI)
+              do iP = iFirst, iLast
+                 call set_ghost_cells(Distr_GI(:,:,iP))
+                 call advance_streaming(Distr_GI(:,:,iP), &
+                      Hamiltonian_NI(:,:,iP), Dt)
+                 MinF = min(MinF, minval(Distr_GI(1:nS,1:nMu,iP)))
+              end do
+              call scatter_local(3600*Dt, Distr_GI)
+              Owned = Distribution_CB(1:nP,:,2:iSLast-iSFirst+2,1)
+              if(.not.all(ieee_is_finite(Owned))) &
+                   call CON_stop(NameTest//': nonfinite distribution')
+              MinF = min(MinF, minval(Owned))
+           end if
+           if(mod(iStep*nSample,nStep) /= 0) CYCLE
+           iSample = iStep*nSample/nStep
+           ! Accumulate unnormalized moments in each s cell using
+           ! dq*dmu*ds/B. Reduce first, then normalize once per sample.
+           do k = W%kFirst, W%kLast
+              iS = W%iOffset + k
+              do j = 1, nMu
+                 Mass_I = W%F_G(1:nP,j,k)*W%Vol_G(1:nP,j,k)
+                 Number = sum(Mass_I)
+                 Sum_VII(:,iS,iSample) = Sum_VII(:,iS,iSample) + &
+                      [Number, dot_product(Energy_I,Mass_I), &
+                      3*MuCell_I(j)*Number]
+              end do
+           end do
+        end do
+      end associate
+      call MPI_allreduce(MinF, Minimum, 1, MPI_REAL, MPI_MIN, iComm, iError)
+      call MPI_allreduce(MPI_IN_PLACE, Sum_VII, size(Sum_VII), MPI_REAL, &
+           MPI_SUM, iComm, iError)
+      History_VI = sum(Sum_VII, dim=2)
+      if(any(History_VI(1,:) <= 0.0)) call CON_stop(NameTest//': empty pulse')
+      ! Independent projection: integrate over p using DeltaQ, then
+      ! over the tube using ds/B. Check the history from this profile.
+      Angle_II = 0.0
+      do k = W%kFirst, W%kLast
+         iS = W%iOffset + k
+         Angle_II(:,iS) = matmul(DeltaQ_I,W%F_G(1:nP,1:nMu,k))* &
+              (RFace_I(iS)**3 - RFace_I(iS-1)**3)/3
+      end do
+      call MPI_allreduce(MPI_IN_PLACE, Angle_II, size(Angle_II), MPI_REAL, &
+           MPI_SUM, iComm, iError)
+      Angle_VI(iMode,:) = sum(Angle_II,dim=2)/History_VI(1,0)
+      History_VI(2,:) = History_VI(2,:)/History_VI(1,:)
+      History_VI(3,:) = History_VI(3,:)/History_VI(1,:)
+      History_VI(1,:) = History_VI(1,:)/History_VI(1,0)
+
+    end subroutine run_wind
+    !==========================================================================
+    subroutine check_wind
+
+      ! Regression at six minutes, common to both grids. Before the
+      ! pulse reaches the short outer boundary both sizes agree. Use
+      ! the no-wind A1 (Test 5 at 0.9 s), then each incremental change,
+      ! not just the larger total. Rows below correspond to lambda0 =
+      ! 0.5, 1.5 and 5 au. These are numerical checks, not exact values.
+      real, parameter:: Ref_VI(5,3) = reshape([ &
+           1.3411167, -0.0022631, -0.0040320, 0.0005738, 11.4597771, &
+           1.8153236, -0.0038562, -0.0038940, 0.0009800, 11.4661869, &
+           2.0927769, -0.0048661, -0.0036713, 0.0015062, 11.4710000], [5,3])
+      ! N/N0 of the four runs at six minutes (columns as above)
+      real, parameter:: RefN_II(4,3) = reshape([ &
+           0.9985657, 0.9986904, 0.9987259, 0.9987089, &
+           0.9976525, 0.9978113, 0.9978450, 0.9978029, &
+           0.9974083, 0.9975450, 0.9975659, 0.9975019], [4,3])
+      real:: D_I(3), Value_I(5), Fraction_I(4)
+      integer:: k
+      !------------------------------------------------------------------------
+      D_I = Hist_VII(3,2:4,nSample) - Hist_VII(3,1:3,nSample)
+      write(*,'(a,3es13.5)') ' Delta A1 (advection, isotropic, shear): ', D_I
+      write(*,'(a,2es13.5)') ' cooling vs advect, net wind: ', &
+           sum(D_I(2:3)), sum(D_I)
+      k = nint(0.1*nSample/tFinal)
+      Value_I = [Hist_VII(3,NoWind_,k), &
+           Hist_VII(3,2:4,k) - Hist_VII(3,1:3,k), Hist_VII(2,Expand_,k)]
+      Fraction_I = DeltaMu*sum(Angle_VI, dim=2)
+      write(*,'(a)') ' check: min f, N/N0, E, A1 from the pitch profile,'// &
+           ' four controls at 6 min'
+      IsPass = IsPass .and. all(ieee_is_finite(Hist_VII)) .and. &
+           all(abs(Value_I - Ref_VI(:,iMfp)) < 1e-5) .and. &
+           all(abs(Hist_VII(1,:,k) - RefN_II(:,iMfp)) < 1e-6) .and. &
+           all(abs(Fraction_I - Hist_VII(1,:,nSample)) < 1e-10) .and. &
+           all(abs(3*DeltaMu*matmul(Angle_VI,MuCell_I) - &
+           Fraction_I*Hist_VII(3,:,nSample)) < 1e-10) .and. &
+           all(abs(Hist_VII(3,:,:)) <= 3) .and. &
+           all(Hist_VII(1,:,1:) <= Hist_VII(1,:,:nSample-1) + 1e-11) .and. &
+           all(Hist_VII(1,:,nSample) > 0.95) .and. &
+           all(Hist_VII(2,3:4,nSample) < Hist_VII(2,Advect_,nSample))
+      if(IsPass)then
+         write(*,'(a)') NameTest//': PASS'
+      else
+         write(*,'(a)') NameTest//': FAIL'
+      end if
+
+    end subroutine check_wind
+
+  end subroutine test_FocusedWind
   !============================================================================
   subroutine test_FocusedCooling(IsFullIn)
 
@@ -4424,7 +4790,6 @@ contains
     ! center is at r = 0.215 au, well inside s = 0.4175 au. The full test
     ! extends to s = 2.2175 au. Neither needs a particular compiled grid.
 
-    use ModPoissonBracket, ONLY: explicit
     use ModUtilities, ONLY: CON_stop
     use, intrinsic:: ieee_arithmetic, ONLY: ieee_is_finite
 
@@ -4432,12 +4797,11 @@ contains
 
     character(len=*), parameter:: NameTest = 'test_FocusedCooling'
     integer, parameter:: nStep = 960
-    real, parameter:: Wind = 400*3600/149597870.7, Dt = 45.0/3600
-    real, allocatable:: F_G(:,:,:), Source_C(:,:,:), Vol_G(:,:,:), &
-         H12_N(:,:,:), H13_N(:,:,:)
-    real:: DtUsed, Number0, Energy0, Time, MinF, MinAll, &
+    real, parameter:: Dt = 45.0/3600
+    type(WindType):: W
+    real:: Number0, Energy0, Time, MinF, MinAll, &
          PlotP_VI(6,nP), History_VI(9,0:2), Time_I(0:2)
-    integer:: nLocal, iOffset, kFirst, kLast, iLeft, iRight, iStep, iFrame
+    integer:: iStep, iFrame
     logical:: UseKorenSave
     character(len=40):: NameFile
     !--------------------------------------------------------------------------
@@ -4450,20 +4814,7 @@ contains
     call set_grid_mu_s(48)
     NameFile = NameTest
     if(IsFull) NameFile = NameTest//'_full'
-    ! At internal boundaries include one extra donor cell in the solve
-    ! on either side. Advance and count only kFirst:kLast (owned cells).
-    if(3*nProc > nS) call CON_stop(NameTest//': need three s cells per rank')
-    kFirst = merge(2, 1, iProc > 0)
-    iOffset = iProc*nS/nProc - (kFirst - 1)
-    kLast = (iProc + 1)*nS/nProc - iOffset
-    nLocal = kLast + merge(1, 0, iProc < nProc - 1)
-    iLeft = merge(iProc - 1, MPI_PROC_NULL, iProc > 0)
-    iRight = merge(iProc + 1, MPI_PROC_NULL, iProc < nProc - 1)
-    allocate(F_G(-1:nP+2,-1:nMu+2,-1:nLocal+2), Source_C(nP,nMu,nLocal), &
-         Vol_G(0:nP+1,0:nMu+1,0:nLocal+1), &
-         H12_N(-1:nP+1,-1:nMu+1,0:nLocal+1), &
-         H13_N(-1:nP+1,0:nMu+1,-1:nLocal+1))
-    call set_wind
+    call set_wind(W, Expand_)
     if(iProc == 0)then
        write(*,'(a)') NameTest//': solar wind only (400 km/s), '// &
             'advection and adiabatic cooling'
@@ -4473,16 +4824,11 @@ contains
             '     L1_p      L1_s      L1_f'
     end if
     UseKorenSave = UseKoren; UseKoren = .true.
-    MinF = minval(F_G(1:nP,1:nMu,kFirst:kLast))
+    MinF = minval(W%F_G(1:nP,1:nMu,W%kFirst:W%kLast))
     do iStep = 0, nStep
        if(iStep > 0)then
-          call set_wind_ghosts
-          DtUsed = Dt
-          call explicit(nP, nMu, nLocal, F_G, Vol_G, Source_C, &
-               Hamiltonian12_N=H12_N, Hamiltonian13_N=H13_N, DtIn=DtUsed)
-          if(DtUsed < Dt) call CON_stop(NameTest//': explicit reduced Dt')
-          associate(Owned => F_G(1:nP,1:nMu,kFirst:kLast))
-            Owned = Owned + Source_C(:,:,kFirst:kLast)
+          call advance_wind(W, Dt, Expand_)
+          associate(Owned => W%F_G(1:nP,1:nMu,W%kFirst:W%kLast))
             if(.not.all(ieee_is_finite(Owned))) &
                  call CON_stop(NameTest//': nonfinite f')
             MinF = min(MinF, minval(Owned))
@@ -4500,72 +4846,6 @@ contains
 
   contains
     !==========================================================================
-    subroutine set_wind
-
-      ! One ghost face on either side for the two Hamiltonians. The ratios
-      ! p/p10 span all 80 cells: cooling populates bins below the release.
-
-      real:: Q_I(-1:nP+1), Shear_I(-1:nLocal+1), r, DlnP
-      real:: Initial_G(-1:nS+2,-1:nMu+2)
-      integer:: i, j, k
-      !------------------------------------------------------------------------
-      DlnP = log(PMax/PMin)/nP
-      do i = -1, nP + 1
-         Q_I(i) = exp(3*(LnPFace_I(0) + i*DlnP))/3
-      end do
-      F_G = 0.0
-      do i = 1, nP
-         call set_initial_f(i, Initial_G)
-         F_G(i,1:nMu,1:nLocal) = &
-              transpose(Initial_G(iOffset+1:iOffset+nLocal,1:nMu))
-      end do
-      do k = -1, nLocal + 1
-         r = RFace_I(iOffset+k)
-         Shear_I(k) = 1.5*RSpiral**2*log(1 + (r/RSpiral)**2) - 0.5*r**2
-         do j = 0, nMu + 1
-            H13_N(:,j,k) = -Wind*r**2*Q_I*DeltaMu
-         end do
-      end do
-      do k = 0, nLocal + 1
-         do j = 0, nMu + 1
-            Vol_G(:,j,k) = Volume_G(iOffset+k,j)*(Q_I(0:nP+1) - Q_I(-1:nP))
-         end do
-         do j = -1, nMu + 1
-            H12_N(:,j,k) = -0.5*Wind*(Shear_I(k) - Shear_I(k-1))*Q_I &
-                 *Mu_I(j)*(1 - Mu_I(j)**2)
-         end do
-      end do
-
-    end subroutine set_wind
-    !==========================================================================
-    subroutine set_wind_ghosts
-
-      ! The boundary correction of explicit differs from its interior
-      ! multidimensional limiter. Recompute the shared flux with an
-      ! interior donor on BOTH ranks, not with the physical inflow rule:
-      ! exchange that cell plus its two ghost planes. Only a true end of
-      ! the line has zero inflow. The p ghosts remain zero; the flux at
-      ! mu = +/-1 vanishes because H12 is zero there.
-
-      real:: Recv_III(nP+4,nMu+4,3)
-      integer:: nSend
-      !------------------------------------------------------------------------
-      if(nProc > 1)then
-         nSend = size(Recv_III)
-         call MPI_sendrecv(F_G(:,:,kLast-2:kLast), nSend, MPI_REAL, &
-              iRight, 1, Recv_III, nSend, MPI_REAL, iLeft, 1, &
-              iComm, MPI_STATUS_IGNORE, iError)
-         if(iProc > 0) F_G(:,:,-1:1) = Recv_III
-         call MPI_sendrecv(F_G(:,:,kFirst:kFirst+2), nSend, MPI_REAL, &
-              iLeft, 2, Recv_III, nSend, MPI_REAL, iRight, 2, &
-              iComm, MPI_STATUS_IGNORE, iError)
-         if(iProc < nProc - 1) F_G(:,:,nLocal:nLocal+2) = Recv_III
-      end if
-      F_G(:,0,:) = F_G(:,1,:); F_G(:,-1,:) = F_G(:,2,:)
-      F_G(:,nMu+1,:) = F_G(:,nMu,:); F_G(:,nMu+2,:) = F_G(:,nMu-1,:)
-
-    end subroutine set_wind_ghosts
-    !==========================================================================
     subroutine measure_cooling
 
       ! Integrate over mu first. One processor contributes to each s cell,
@@ -4578,16 +4858,16 @@ contains
       integer:: j, k, iS, iRow
       !------------------------------------------------------------------------
       Sum_VI = 0.0
-      do k = kFirst, kLast
-         iS = iOffset + k
+      do k = W%kFirst, W%kLast
+         iS = W%iOffset + k
          if(iStep == 0)then
-            Exact_C = F_G(1:nP,1:nMu,k)
+            Exact_C = W%F_G(1:nP,1:nMu,k)
          else
             call exact_cooling(iS, Exact_C)
          end if
          do j = 1, nMu
-            Mass_I = F_G(1:nP,j,k)*Vol_G(1:nP,j,k)
-            Ref_I = Exact_C(:,j)*Vol_G(1:nP,j,k)
+            Mass_I = W%F_G(1:nP,j,k)*W%Vol_G(1:nP,j,k)
+            Ref_I = Exact_C(:,j)*W%Vol_G(1:nP,j,k)
             Sum_VI(1:nP,iS) = Sum_VI(1:nP,iS) + Mass_I
             Sum_VI(nP+1:2*nP,iS) = Sum_VI(nP+1:2*nP,iS) + Ref_I
             Sum_VI(2*nP+1:,iS) = Sum_VI(2*nP+1:,iS) + &
@@ -4938,6 +5218,36 @@ contains
 
   end subroutine test_FocusedScatterStep
   !============================================================================
+  subroutine get_path(NameTest, iMfp)
+
+    ! For Tests 5 and 7 select the upstream mean free path at 1 au
+    ! and 1 GV. Each invocation initializes scattering only once.
+
+    use ModUtilities, ONLY: CON_stop
+    character(len=:), allocatable, intent(inout):: NameTest
+    integer, intent(out):: iMfp
+    character(len=16):: StringMfp
+    integer:: iStatus
+    !--------------------------------------------------------------------------
+    iMfp = 1
+    if(command_argument_count() > 1)then
+       call get_command_argument(2, StringMfp, status=iStatus)
+       if(iStatus /= 0 .or. command_argument_count() > 2) &
+            call CON_stop(NameTest//': supply one lambda0 in au')
+       select case(trim(StringMfp))
+       case('0.5', '.5')
+          iMfp = 1
+       case('1.5')
+          iMfp = 2; NameTest = NameTest//'_lambda15'
+       case('5.0', '5')
+          iMfp = 3; NameTest = NameTest//'_lambda50'
+       case default
+          call CON_stop(NameTest//': lambda0 must be 0.5, 1.5 or 5.0 au')
+       end select
+    end if
+
+  end subroutine get_path
+  !============================================================================
   subroutine test_FocusedStreamScatter(IsFullIn, UseFocusingIn)
 
     ! Stream (and focus on the spiral), then scatter at the new positions.
@@ -4948,10 +5258,8 @@ contains
     use ModUtilities, ONLY: CON_stop
 
     logical, optional, intent(in):: IsFullIn, UseFocusingIn
-    real, parameter:: Lambda0_I(3) = [Lambda0Scat, 1.5, 5.0]
     character(len=:), allocatable:: NameTest
-    character(len=16):: StringMfp
-    integer:: nStep, iRun, iMfp, iStatus
+    integer:: nStep, iRun, iMfp
     ! The final f at Dt/4 on this processor and the results at Dt,
     ! Dt/2 and Dt/4. The off run uses the exact solution without scattering.
     real, allocatable:: Ref_CI(:,:,:)
@@ -4965,21 +5273,7 @@ contains
     iMfp = 1
     if(UseFocusing)then
        NameTest = 'test_FocusedStreamFocusScatter'
-       if(command_argument_count() > 1)then
-          call get_command_argument(2, StringMfp, status=iStatus)
-          if(iStatus /= 0 .or. command_argument_count() > 2) &
-               call CON_stop(NameTest//': supply one lambda0 in au')
-          select case(trim(StringMfp))
-          case('0.5', '.5')
-             iMfp = 1
-          case('1.5')
-             iMfp = 2; NameTest = NameTest//'_lambda15'
-          case('5.0', '5')
-             iMfp = 3; NameTest = NameTest//'_lambda50'
-          case default
-             call CON_stop(NameTest//': lambda0 must be 0.5, 1.5 or 5.0 au')
-          end select
-       end if
+       call get_path(NameTest, iMfp)
     end if
     if(nMomentum /= nP .or. nPitchAngle /= 48) call CON_stop(NameTest// &
          ': configure with ./Config.pl -g=20000,80,48')
@@ -5119,11 +5413,26 @@ contains
     ! No interpolation or summation; the two small grids are replicated.
 
     use SP_ModDistribution, ONLY: Distribution_CB
-    use SP_ModDiffusion, ONLY: scatter_distribution
 
     real, intent(in):: DtSi
     real, intent(inout):: Distr_GI(-1:nS+2,-1:nMu+2,iPMin:iPMax)
     real, intent(out):: Work_C(iPMin:iPMax,nMu,nS)
+    integer:: nX
+    !--------------------------------------------------------------------------
+    call scatter_local(DtSi, Distr_GI)
+    nX = iSLast - iSFirst + 2
+    Work_C(:,:,iSFirst:iSLast) = Distribution_CB(iPMin:iPMax,:,2:nX,1)
+    call to_streaming(Work_C, Distr_GI)
+
+  end subroutine scatter_step
+  !============================================================================
+  subroutine scatter_local(DtSi, Distr_GI)
+
+    use SP_ModDistribution, ONLY: Distribution_CB
+    use SP_ModDiffusion, ONLY: scatter_distribution
+
+    real, intent(in):: DtSi
+    real, intent(inout):: Distr_GI(-1:nS+2,-1:nMu+2,iPMin:iPMax)
 
     real:: nSi_I(iSLast-iSFirst+2), BSi_I(iSLast-iSFirst+2)
     integer:: i, nX
@@ -5137,30 +5446,36 @@ contains
     end do
     nSi_I = nPlasmaSi; BSi_I = BPlasmaSi
     call scatter_distribution(1, nX, nSi_I, BSi_I, DtSi)
-    Work_C(:,:,iSFirst:iSLast) = Distribution_CB(iPMin:iPMax,:,2:nX,1)
+
+  end subroutine scatter_local
+  !============================================================================
+  subroutine to_streaming(Work_C, Distr_GI)
+
+    real, intent(inout):: Work_C(iPMin:iPMax,nMu,nS)
+    real, intent(inout):: Distr_GI(-1:nS+2,-1:nMu+2,iPMin:iPMax)
+    integer:: i
+    !--------------------------------------------------------------------------
     if(nProc > 1) call gather_blocks(Work_C)
     do i = iFirst, iLast
        Distr_GI(1:nS,1:nMu,i) = transpose(Work_C(i,:,:))
     end do
 
-  contains
-    !==========================================================================
-    subroutine gather_blocks(Data_C)
+  end subroutine to_streaming
+  !============================================================================
+  subroutine gather_blocks(Data_C)
 
-      real, intent(inout):: Data_C(:,:,:)
-      integer:: nCount_I(0:nProc-1), Offset_I(0:nProc), nBlock, k
-      !------------------------------------------------------------------------
-      nBlock = size(Data_C,1)*size(Data_C,2)
-      do k = 0, nProc
-         Offset_I(k) = nBlock*(k*size(Data_C,3)/nProc)
-      end do
-      nCount_I = Offset_I(1:nProc) - Offset_I(0:nProc-1)
-      call MPI_allgatherv(MPI_IN_PLACE, 0, MPI_REAL, Data_C, nCount_I, &
-           Offset_I(0:nProc-1), MPI_REAL, iComm, iError)
+    real, intent(inout):: Data_C(:,:,:)
+    integer:: nCount_I(0:nProc-1), Offset_I(0:nProc), nBlock, k
+    !------------------------------------------------------------------------
+    nBlock = size(Data_C,1)*size(Data_C,2)
+    do k = 0, nProc
+       Offset_I(k) = nBlock*(k*size(Data_C,3)/nProc)
+    end do
+    nCount_I = Offset_I(1:nProc) - Offset_I(0:nProc-1)
+    call MPI_allgatherv(MPI_IN_PLACE, 0, MPI_REAL, Data_C, nCount_I, &
+         Offset_I(0:nProc-1), MPI_REAL, iComm, iError)
 
-    end subroutine gather_blocks
-    !==========================================================================
-  end subroutine scatter_step
+  end subroutine gather_blocks
   !============================================================================
   subroutine check_stream_scatter(NameTest, nStep, Result_VI, Off_V, &
        History_VII, iMfp)
@@ -5462,8 +5777,8 @@ contains
     ! Momentum grid: nP logarithmic cells in p from PMin to PMax (0.73 to
     ! 22 MeV). The release spectrum
     !   S = exp(1 - 1/(1 - z**2)) for |z| < 1 (0 else), z = ln(p)/0.35,
-    ! holds protons from 5 to 20 MeV, most at 10 MeV; only the 34 cells
-    ! with S > 0 are advanced, in contiguous parts on the processors. The
+    ! holds protons from 5 to 20 MeV, most at 10 MeV. Test 5 streams
+    ! the 34 cells with S > 0. Test 7 streams all 80 in every run. The
     ! speed is relativistic: with x = p*p10/(m*c) (m: proton mass),
     ! v = c*x/sqrt(1 + x**2) (1.04 au/h at 10 MeV), and the kinetic energy
     ! is E = m*c**2*(sqrt(1 + x**2) - 1). The cell averages of S, v and E
@@ -7278,7 +7593,7 @@ program test_transport
   use ModTestTransport, ONLY: test_FocusedStreamingStep, &
        test_FocusedStreamingMu96, test_FocusedFocusingStep, &
        test_FocusedFocusingMu96, test_FocusedScatterStep, &
-       test_FocusedStreamScatter, test_FocusedCooling
+       test_FocusedStreamScatter, test_FocusedCooling, test_FocusedWind
   use ModUtilities, ONLY: CON_stop, lower_case
   use ModMpi
   use SP_ModProc, ONLY: iComm, iProc, nProc, iError
@@ -7381,6 +7696,10 @@ program test_transport
      call test_FocusedStreamScatter(UseFocusingIn=.true.)
   case('focused_stream_focus_scatter_full')
      call test_FocusedStreamScatter(IsFullIn=.true., UseFocusingIn=.true.)
+  case('focused_stream_focus_scatter_cool')
+     call test_FocusedWind
+  case('focused_stream_focus_scatter_cool_full')
+     call test_FocusedWind(IsFullIn=.true.)
   case('focused_cool')
      call test_FocusedCooling
   case('focused_cool_full')
@@ -7405,7 +7724,9 @@ program test_transport
           'focused_scatter, focused_scatter_full, '// &
           'focused_stream_scatter, focused_stream_scatter_full, '// &
           'focused_stream_focus_scatter, focused_stream_focus_scatter_full, '// &
-          'focused_cool or focused_cool_full')
+          'focused_cool, focused_cool_full, '// &
+          'focused_stream_focus_scatter_cool or '// &
+          'focused_stream_focus_scatter_cool_full')
   end select
 
   call MPI_finalize(iError)
