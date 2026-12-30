@@ -120,7 +120,7 @@ contains
           call read_param_connectivity(NameCommand)
        case('#VERBOSE')
           call read_param_testfunc(NameCommand)
-       case('#SATELLITE','#TESTTRIANGULATE')
+       case('#SATELLITE','#TESTTRIANGULATE','#SATELLITEKERNEL')
           if(.not.IsFirstSession) CYCLE
           call read_param_satellite(NameCommand)
        case('#TRIANGULATION')

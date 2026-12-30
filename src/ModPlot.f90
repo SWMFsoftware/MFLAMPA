@@ -995,7 +995,8 @@ contains
     use ModMpi
     use SP_ModChannel, ONLY: get_integral_flux
     use SP_ModDistribution, ONLY: Mu_C
-    use SP_ModSatellite, ONLY: nSat, write_satellite_file
+    use SP_ModSatellite, ONLY: nSat, write_satellite_file, &
+         UseSatKernel, write_satellite_kernel
     use SP_ModConnectivity, ONLY: DoSaveConnectivity, &
          write_connectivity_satellite_files
     use SP_ModGrid, ONLY: Used_B
@@ -1028,6 +1029,7 @@ contains
     ! check whether this is a call for initial output
     if(IsInitialOutput)then
        if(nSat > 0) call write_satellite_file(.true.)
+       if(UseSatKernel) call write_satellite_kernel(.true.)
        if(DoSaveConnectivity) call write_connectivity_satellite_files(.true.)
        if(.not.DoSaveInitial)RETURN
     end if
@@ -1047,6 +1049,7 @@ contains
        end if
     end if
     if(nSat > 0) call write_satellite_file(.false.)
+    if(UseSatKernel) call write_satellite_kernel(.false.)
     if(DoSaveConnectivity) call write_connectivity_satellite_files(.false.)
     ! Save outputs into each file (according to StringPlot)
     do iFile = 1, nFileOut

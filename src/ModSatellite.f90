@@ -23,6 +23,8 @@ module SP_ModSatellite
   public:: read_satellite_input_files ! read satellite trajectories
   public:: set_satellite_positions    ! set satellite positions
   public:: write_satellite_file
+  public:: read_kernel_input_files    ! read trajectories for the kernel
+  public:: write_satellite_kernel     ! flux at satellites, 3D kernel average
   public:: get_satellite_position_at_time
   public:: get_satellite_time_range
 
@@ -72,6 +74,22 @@ module SP_ModSatellite
   ! Test triangulation
   logical, public :: DoTestTri = .false.
   real :: XyzLocTestTri_I(nDim)
+
+  ! ----- Flux at the satellites as a 3D kernel average (#SATELLITEKERNEL) ----
+  ! Every segment of every line contributes, see write_satellite_kernel.
+  ! Off by default. Independent of #SATELLITE: the command has its own
+  ! list of trajectory files, and nothing here uses the triangulation.
+  logical, public :: UseSatKernel = .false.
+  integer :: nSatKernel = 0
+  character(len=100) :: NameFileSatKernel_I(MaxSat)
+  character(len=50)  :: NameSatKernel_I(MaxSat)
+  real :: SigmaAngleKernel = 5.0 ! angular width [deg]
+  real :: SigmaRKernel     = 5.0 ! radial width [Rs]
+  real :: WeightMinKernel  = 0.1 ! no value below this sum of weights
+  ! Trajectories in the coordinate system of the run: the last point before
+  ! StartTime and all the later ones; time is relative to StartTime
+  integer :: nPointKernel_I(MaxSat) = 0, iPointKernel_I(MaxSat) = 1
+  real, allocatable :: TimeSatKernel_II(:,:), XyzSatKernel_DII(:,:,:)
 contains
   !============================================================================
   subroutine read_param(NameCommand)
@@ -113,6 +131,27 @@ contains
           if(l2+1 <= 0) l2 = len_trim(NameFileSat_I(iSat))
           NameSat_I(iSat) = NameFileSat_I(iSat)(l1:l2)
        end do
+    case("#SATELLITEKERNEL")
+       call read_var('UseSatelliteKernel', UseSatKernel)
+       if(UseSatKernel) then
+          call read_var('SigmaAngleKernel', SigmaAngleKernel)
+          call read_var('SigmaRadiusKernel', SigmaRKernel)
+          call read_var('WeightMinKernel', WeightMinKernel)
+          if(SigmaAngleKernel <= 0.0 .or. SigmaRKernel <= 0.0) &
+               call CON_stop(NameSub//': the widths in '// &
+               '#SATELLITEKERNEL must be positive')
+          call read_var('nSatelliteKernel', nSatKernel)
+          if(nSatKernel < 1 .or. nSatKernel > MaxSat) call CON_stop( &
+               NameSub//': nSatelliteKernel must be from 1 to MaxSat')
+          do iSat = 1, nSatKernel
+             call read_var('NameTrajectoryFile', NameFileSatKernel_I(iSat))
+             l1 = index(NameFileSatKernel_I(iSat), '/', back=.true.) + 1
+             l2 = index(NameFileSatKernel_I(iSat), '.', back=.true.) - 1
+             if(l1-1 <= 0) l1 = 1
+             if(l2+1 <= l1) l2 = len_trim(NameFileSatKernel_I(iSat))
+             NameSatKernel_I(iSat) = NameFileSatKernel_I(iSat)(l1:l2)
+          end do
+       end if
     case default
        call CON_stop(NameSub//' unknown command='//NameCommand)
     end select
@@ -751,6 +790,252 @@ contains
     end subroutine get_mag_connectivity
     !==========================================================================
   end subroutine write_satellite_file
+  !============================================================================
+  subroutine read_kernel_input_files
+
+    ! Read the trajectory files of #SATELLITEKERNEL (same format as for
+    ! #SATELLITE: #COOR, coordinate system, #START, then lines of
+    ! yyyy mm dd hh mm ss ms x y z), transform them into the coordinate
+    ! system of the run and keep the last point before StartTime and all
+    ! the later ones.
+
+    use CON_axes, ONLY: transform_matrix
+    use ModTimeConvert, ONLY: time_int_to_real
+    use ModIoUnit, ONLY: UnitTmp_
+    use ModKind, ONLY: Real8_
+
+    character(len=100) :: StringLine
+    character(len=3)   :: TypeCoordSat
+    integer :: iSat, iPass, nPoint, MaxPoint, iFirst, i, iTime_I(7)
+    real    :: Xyz_D(nDim)
+    real(Real8_) :: DateTime
+    real, allocatable :: Time_I(:), Xyz_DI(:,:)
+    character(len=*), parameter:: NameSub = 'read_kernel_input_files'
+    !--------------------------------------------------------------------------
+    if(allocated(TimeSatKernel_II)) RETURN
+    ! Pass 1 counts the points, pass 2 reads them (root processor)
+    MaxPoint = 0
+    do iPass = 1, 2
+       if(iPass == 2)then
+          call MPI_BCAST(MaxPoint, 1, MPI_INTEGER, 0, iComm, iError)
+          allocate(Time_I(MaxPoint), Xyz_DI(nDim, MaxPoint))
+          allocate(TimeSatKernel_II(MaxPoint, nSatKernel))
+          allocate(XyzSatKernel_DII(nDim, MaxPoint, nSatKernel))
+       end if
+       do iSat = 1, nSatKernel
+          nPoint = 0; iFirst = 1
+          if(iProc == 0)then
+             TypeCoordSat = 'HGI'
+             call open_file(file=NameFileSatKernel_I(iSat), status='old', &
+                  NameCaller=NameSub)
+             READFILE: do
+                read(UnitTmp_,'(a)', iostat=iError) StringLine
+                if(iError /= 0) EXIT READFILE
+                if(index(StringLine, '#COOR') > 0) &
+                     read(UnitTmp_,'(a)') TypeCoordSat
+                if(index(StringLine, '#START') > 0)then
+                   do
+                      read(UnitTmp_,*, iostat=iError) iTime_I, Xyz_D
+                      if(iError /= 0) EXIT READFILE
+                      nPoint = nPoint + 1
+                      if(iPass == 1) CYCLE
+                      call time_int_to_real(iTime_I, DateTime)
+                      Time_I(nPoint) = DateTime - StartTime
+                      Xyz_DI(:, nPoint) = Xyz_D
+                      ! last point before the start of the run
+                      if(Time_I(nPoint) < 0.0) iFirst = nPoint
+                   end do
+                end if
+             end do READFILE
+             call close_file
+             if(nPoint < 2) call CON_stop(NameSub//': less than 2 points in ' &
+                  //trim(NameFileSatKernel_I(iSat)))
+             if(iPass == 2 .and. TypeCoordSystem /= TypeCoordSat)then
+                do i = iFirst, nPoint
+                   Xyz_DI(:, i) = matmul(transform_matrix(Time_I(i), &
+                        TypeCoordSat, TypeCoordSystem), Xyz_DI(:, i))
+                end do
+             end if
+          end if
+          if(iPass == 1)then
+             MaxPoint = max(MaxPoint, nPoint)
+             CYCLE
+          end if
+          call MPI_BCAST(nPoint, 1, MPI_INTEGER, 0, iComm, iError)
+          call MPI_BCAST(iFirst, 1, MPI_INTEGER, 0, iComm, iError)
+          call MPI_BCAST(Time_I, nPoint, MPI_REAL, 0, iComm, iError)
+          call MPI_BCAST(Xyz_DI, nDim*nPoint, MPI_REAL, 0, iComm, iError)
+          nPointKernel_I(iSat) = nPoint - iFirst + 1
+          TimeSatKernel_II(1:nPointKernel_I(iSat), iSat) = &
+               Time_I(iFirst:nPoint)
+          XyzSatKernel_DII(:, 1:nPointKernel_I(iSat), iSat) = &
+               Xyz_DI(:, iFirst:nPoint)
+          iPointKernel_I(iSat) = 1
+       end do
+    end do
+    deallocate(Time_I, Xyz_DI)
+
+  end subroutine read_kernel_input_files
+  !============================================================================
+  subroutine write_satellite_kernel(IsFirstCall)
+
+    ! Flux at the satellites as a kernel average over ALL the segments of
+    ! ALL the field lines (#SATELLITEKERNEL), written into
+    ! SP/IO2/satkernel_<satellite>.out. It does not use the triangulation
+    ! and does not need #SATELLITE.
+    !
+    ! A segment between two neighboring vertices has the weight
+    !
+    !   w = |dR| * exp(-Angle**2/(2*SigmaAngle**2))
+    !            * exp(-(R - RSat)**2/(2*SigmaR**2)) / (SigmaR*sqrt(2*pi))
+    !
+    ! where dR is the difference of the heliocentric distances of the two
+    ! vertices, R and Angle are the heliocentric distance of the middle
+    ! of the segment and its angular distance from the satellite, and RSat
+    ! is the heliocentric distance of the satellite. The flux of each
+    ! channel is exp(sum(w*ln(Flux))/sum(w)), with ln(Flux) of a segment
+    ! the mean of the two vertices.
+    !
+    ! Unlike the intersection with a sphere (search_line), which takes one
+    ! point per line, a line that crosses the sphere several times (folded
+    ! behind a shock) contributes at every crossing, and a line that grazes
+    ! the sphere contributes in proportion to the radial extent it has
+    ! there. For SigmaR -> 0 a line that crosses the sphere once has the
+    ! weight exp(-Angle**2/(2*SigmaAngle**2)) of its crossing point.
+    ! No value is given (-1.0) where the sum of the weights is below
+    ! WeightMinKernel. No line is written for a time outside the
+    ! trajectory file.
+
+    use SP_ModChannel, ONLY: Flux0_, FluxMax_, Flux_VIB, &
+         NameFluxChannel_I, NameFluxUnit_I
+    use SP_ModGrid, ONLY: nLine, Used_B, nVertex_B, MHData_VIB, X_, Z_
+    use SP_ModProc, ONLY: nProc
+    use ModIoUnit, ONLY: UnitTmp_
+    use ModNumConst, ONLY: cDegToRad, cTwoPi
+    use ModTimeConvert, ONLY: time_real_to_int
+
+    logical, intent(in) :: IsFirstCall
+
+    ! Fluxes below this value are set to it before the logarithm is taken
+    real, parameter :: FluxMinKernel = 1.0e-30
+    ! Segments farther than this many SigmaR from the sphere are skipped
+    ! (their weight is below exp(-50))
+    real, parameter :: nSigmaRMax = 10.0
+
+    ! name of the output file
+    character(len=100) :: NameFile
+    character(len=500) :: String
+    ! loop variables
+    integer :: iSat, iLine, iVertex, iFlux, iEnd, i, nPoint
+    integer :: iTime_I(7)
+    ! satellite and segment geometry
+    real :: XyzSat_D(nDim), RSat, XyzMid_D(nDim), RMid, R1, R2
+    real :: CosAngle, Angle, Weight, dTime
+    ! sum of the weights (first element) and of weight*ln(flux)
+    real :: Sum_I(Flux0_-1:FluxMax_), Flux_V(Flux0_:FluxMax_)
+    real :: LogFlux1_V(Flux0_:FluxMax_), LogFlux2_V(Flux0_:FluxMax_)
+
+    character(len=*), parameter:: NameSub = 'write_satellite_kernel'
+    !--------------------------------------------------------------------------
+    if(.not.allocated(TimeSatKernel_II)) call read_kernel_input_files
+    if(IsFirstCall)then
+       ! write headers to the files
+       if(iProc /= 0) RETURN
+       do iSat = 1, nSatKernel
+          NameFile = trim(NamePlotDir)//'satkernel_'//&
+               trim(NameSatKernel_I(iSat))//'.out'
+          call open_file(file=NameFile, status='replace', &
+               NameCaller=NameSub)
+          write(String,'(a,f6.2,a,f6.2,a,es9.2,a)') &
+               'Kernel average along the '//trim(NameSatKernel_I(iSat))// &
+               ' trajectory: SigmaAngle=', SigmaAngleKernel, &
+               ' deg SigmaRadius=', SigmaRKernel, ' Rs WeightMin=', &
+               WeightMinKernel, ' [# # # # # s ms Rs Rs Rs'
+          do iFlux = Flux0_, FluxMax_
+             String = trim(String)//' '//trim(NameFluxUnit_I(iFlux))
+          end do
+          write(UnitTmp_,'(a)')trim(String)//' Rs]'
+          String = 'yyyy mm dd HH MM ss ms xsat ysat zsat'
+          do iFlux = Flux0_, FluxMax_
+             String = trim(String)//' '//trim(NameFluxChannel_I(iFlux))
+          end do
+          write(UnitTmp_,'(a)')trim(String)//' weightsum'
+          call close_file
+       end do
+       RETURN
+    end if
+
+    KERNEL_SATELLITE: do iSat = 1, nSatKernel
+       ! Position of the satellite: linear interpolation in time
+       nPoint = nPointKernel_I(iSat)
+       if(SPTime < TimeSatKernel_II(1, iSat) .or. &
+            SPTime > TimeSatKernel_II(nPoint, iSat)) CYCLE KERNEL_SATELLITE
+       i = max(2, iPointKernel_I(iSat))
+       if(TimeSatKernel_II(i-1, iSat) > SPTime) i = 2
+       do while(i < nPoint .and. TimeSatKernel_II(i, iSat) < SPTime)
+          i = i + 1
+       end do
+       iPointKernel_I(iSat) = i
+       dTime = (SPTime - TimeSatKernel_II(i-1, iSat)) / max(1e-30, &
+            TimeSatKernel_II(i, iSat) - TimeSatKernel_II(i-1, iSat))
+       XyzSat_D = (1.0 - dTime)*XyzSatKernel_DII(:, i-1, iSat) + &
+            dTime*XyzSatKernel_DII(:, i, iSat)
+       RSat = norm2(XyzSat_D)
+       if(RSat <= 0.0)CYCLE KERNEL_SATELLITE
+
+       ! Sum over the segments of the lines of this processor
+       Sum_I = 0.0
+       LINE: do iLine = 1, nLine
+          if(.not.Used_B(iLine)) CYCLE LINE
+          iEnd = nVertex_B(iLine)
+          if(iEnd < 2) CYCLE LINE
+          R2 = norm2(MHData_VIB(X_:Z_, 1, iLine))
+          do iVertex = 1, iEnd - 1
+             R1 = R2
+             R2 = norm2(MHData_VIB(X_:Z_, iVertex+1, iLine))
+             XyzMid_D = 0.5*(MHData_VIB(X_:Z_, iVertex, iLine) + &
+                  MHData_VIB(X_:Z_, iVertex+1, iLine))
+             RMid = norm2(XyzMid_D)
+             if(RMid <= 0.0) CYCLE
+             if(abs(RMid - RSat) > nSigmaRMax*SigmaRKernel) CYCLE
+             CosAngle = sum(XyzMid_D*XyzSat_D)/(RMid*RSat)
+             Angle = acos(max(-1.0, min(1.0, CosAngle)))
+             Weight = abs(R2 - R1) &
+                  *exp(-0.5*(Angle/(SigmaAngleKernel*cDegToRad))**2) &
+                  *exp(-0.5*((RMid - RSat)/SigmaRKernel)**2) &
+                  /(SigmaRKernel*sqrt(cTwoPi))
+             LogFlux1_V = log(max(Flux_VIB(Flux0_:FluxMax_, iVertex, &
+                  iLine), FluxMinKernel))
+             LogFlux2_V = log(max(Flux_VIB(Flux0_:FluxMax_, iVertex+1, &
+                  iLine), FluxMinKernel))
+             Sum_I(Flux0_-1) = Sum_I(Flux0_-1) + Weight
+             Sum_I(Flux0_:FluxMax_) = Sum_I(Flux0_:FluxMax_) + &
+                  Weight*0.5*(LogFlux1_V + LogFlux2_V)
+          end do
+       end do LINE
+       ! Sum over the processors
+       if(nProc > 1) call mpi_reduce_real_array(Sum_I, size(Sum_I), &
+            MPI_SUM, 0, iComm, iError)
+       if(iProc /= 0) CYCLE KERNEL_SATELLITE
+
+       if(Sum_I(Flux0_-1) >= WeightMinKernel .and. &
+            Sum_I(Flux0_-1) > 0.0)then
+          Flux_V = exp(Sum_I(Flux0_:FluxMax_)/Sum_I(Flux0_-1))
+       else
+          Flux_V = -1.0
+       end if
+       NameFile = trim(NamePlotDir)//'satkernel_'//&
+            trim(NameSatKernel_I(iSat))//'.out'
+       call open_file(file=NameFile, position='append', &
+            status='unknown', NameCaller=NameSub)
+       call time_real_to_int(StartTime + SPTime, iTime_I)
+       write(UnitTmp_, &
+            '(i4.4,5(1X,i2.2),1X,i3.3,3(1X,f10.4),30(1X,es12.4))') &
+            iTime_I, XyzSat_D, Flux_V, Sum_I(Flux0_-1)
+       call close_file
+    end do KERNEL_SATELLITE
+
+  end subroutine write_satellite_kernel
   !============================================================================
 end module SP_ModSatellite
 !==============================================================================

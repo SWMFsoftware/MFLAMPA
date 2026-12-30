@@ -1221,6 +1221,56 @@ plotting same as in SP, and NameTrajectoryFile is the path of the
 trajectory file.
 </command>
 
+<command name="SATELLITEKERNEL" if="$_IsFirstSession">
+  <parameter name="UseSatelliteKernel" type="logical" default="F" />
+  <if expr="$UseSatelliteKernel">
+    <parameter name="SigmaAngleKernel" type="real" min="0" default="5.0" />
+    <parameter name="SigmaRadiusKernel" type="real" min="0" default="5.0" />
+    <parameter name="WeightMinKernel" type="real" min="0" default="0.1" />
+    <parameter name="nSatelliteKernel" type="integer" min="1" max="10"
+	       default="1" />
+    <for name="iSatellite" from="1" to="$nSatelliteKernel">
+      <parameter name="NameTrajectoryFile" type="string" />
+    </for>
+  </if>
+
+#SATELLITEKERNEL
+T			UseSatelliteKernel
+5.0			SigmaAngleKernel [deg]
+5.0			SigmaRadiusKernel [Rs]
+0.1			WeightMinKernel
+1			nSatelliteKernel
+../TRAJECTORY/earth.dat	NameTrajectoryFile
+
+This command can only be used in the first session. It does not need
+the #SATELLITE command and does not use the triangulation.
+
+If UseSatelliteKernel is true, the fluxes at the satellites listed here
+(trajectory files of the same format as for #SATELLITE) are calculated as
+a kernel average over all the segments of all the field lines and written
+into SP/IO2/satkernel_SATELLITE.out at the times of the plots (#NOUTPUT).
+A segment between two neighboring vertices has the weight
+
+  w = |dR| exp(-Angle^2/(2 SigmaAngle^2))
+           exp(-(R - RSat)^2/(2 SigmaRadius^2)) / (SigmaRadius sqrt(2 pi))
+
+where dR is the difference of the heliocentric distances of the two
+vertices, R and Angle are the heliocentric distance of the middle of the
+segment and its angular distance from the satellite, and RSat is the
+heliocentric distance of the satellite. The flux in each channel is
+exp(sum(w ln(flux))/sum(w)). The file contains the time, the position of
+the satellite, the fluxes and the sum of the weights. The fluxes are
+set to -1 where the sum of the weights is below WeightMinKernel. No line
+is written for a time outside the trajectory file.
+
+Unlike the triangulation of the points where the lines cross the sphere
+of the satellite (one point per line), a line that crosses the sphere
+several times contributes at every crossing, and a line that is nearly
+tangent to the sphere contributes in proportion to its radial extent there.
+
+By default the kernel average is not calculated.
+</command>
+
 <command name="SAVEPLOT">
   <parameter name="nFileOut" type="integer" min="0" default="0" />
     <for name="iPlot" from="1" to="$nFileOut">
