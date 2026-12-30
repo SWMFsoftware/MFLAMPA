@@ -466,8 +466,19 @@ contains
     ! line reaches the given radial distance
     IsFound = .true.
     ! find index of first particle above Radius
-    iXOut = minloc(State_VIB(R_, 1:nVertex_B(iLine), iLine), &
-         DIM=1, MASK=State_VIB(R_, 1:nVertex_B(iLine), iLine) > Radius)
+    ! 2026-12-15: the FIRST vertex along the line above Radius, as the header
+    ! says. Was the vertex with the smallest R above Radius anywhere on the
+    ! line (minloc below). On a line that crosses the sphere more than once
+    ! (R not monotonic, e.g. behind a CME) that vertex flips between the
+    ! crossings from one call to the next, and at an inward crossing the
+    ! vertex iXOut-1 is also above Radius, so the weight extrapolates.
+    ! iXOut = minloc(State_VIB(R_, 1:nVertex_B(iLine), iLine), &
+    !      DIM=1, MASK=State_VIB(R_, 1:nVertex_B(iLine), iLine) > Radius)
+    do iXOut = 1, nVertex_B(iLine)
+       if(State_VIB(R_, iXOut, iLine) > Radius) EXIT
+    end do
+    ! last vertex exactly at Radius: no vertex above, use the last one
+    iXOut = min(iXOut, nVertex_B(iLine))
 
     ! get interpolation weight, if necessary
     if(present(Weight)) then
