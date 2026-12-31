@@ -556,13 +556,17 @@ contains
        ! also see Borovikov 2019, doi:10.48550/arXiv.1911.10165
        ! Gyroradius = cGyroRadius * momentum / |B|
        ! DInner \propto (B/\delta B)**2*Gyroradius*Vel/|B|
+       ! If UseBtotal, B in (B/\delta B)**2 and in the gyroradius is
+       ! sqrt(B**2 + (\delta B)**2), so that (B/\delta B)**2 >= 1;
+       ! otherwise BtotalSi_I = BSi_I and nothing changes.
+       ! The final 1/|B| is the D/B normalization and keeps the mean field
        ! ------------------------------------------------------
        ! effective level of turbulence is different for different momenta:
        ! (\delta B)**2 \propto Gyroradius**(1/3)
-       CoefLambdaxx_I(1:nX) = (cCoef/3.0)*BSi_I(1:nX)**2 /        &
+       CoefLambdaxx_I(1:nX) = (cCoef/3.0)*BtotalSi_I(1:nX)**2 /   &
             (cMu*sum(MHData_VIB(Wave1_:Wave2_,1:nX,iLine),1))*    &
-            (ScaleSi_I(1:nX)**2*cGyroRadius*MomentumInjSi/BSi_I(1:nX))&
-            **(1.0/3)
+            (ScaleSi_I(1:nX)**2*cGyroRadius*MomentumInjSi/        &
+            BtotalSi_I(1:nX))**(1.0/3)
        do iP = 1, nP
           DInnerSi_II(1:nX, iP) = CoefLambdaxx_I(1:nX)* &
                Momentum_G(iP)**(1.0/3)*SpeedSi_G(iP)/BSi_I(1:nX)
